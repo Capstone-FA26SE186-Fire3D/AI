@@ -32,7 +32,7 @@ def test_process_sample_outputs_pass(tmp_path: Path):
     assert glb.outcome == bld.outcome == "Passed", glb.issues
     assert glb.issues == bld.issues
     for i in glb.issues:
-        assert set(i) <= {"severity", "code", "message", "ifcGlobalIds"}
+        assert set(i) <= {"severity", "code", "message", "ifcGlobalIds", "evidence"}
         assert "ifcGlobalIds" not in i or i["ifcGlobalIds"]
     jsonschema.validate(glb.metadata, GEO_SCHEMA)
     jsonschema.validate(bld.metadata, BLD_SCHEMA)

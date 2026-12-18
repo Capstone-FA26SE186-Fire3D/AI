@@ -15,6 +15,7 @@ from worker.pipeline.classify import Candidate
 from worker.pipeline.extract import IfcModelInfo, Storey
 from worker.pipeline.geometry import COORDINATE_TRANSFORM
 from worker.pipeline.qa import QaIssue
+from worker.pipeline.inventory import LIST_LIMIT, inventory_issues
 
 log = logging.getLogger("ifc-worker")
 
@@ -192,6 +193,7 @@ def building_metadata(
     rotations: dict[str, float] | None = None,
     space_boxes: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
     node_map: dict[str, str] | None = None,
+    semantic_ids: set[str] | None = None,
 ) -> dict:
     """`positions`: GlobalId -> (min, max) GLB-space bbox in metres. A degenerate box (min == max)
     is a placement-only point: the interactable gets a position but no bbox.
@@ -228,7 +230,8 @@ def building_metadata(
             lo, hi = (np.asarray(b, dtype=float) for b in box)
             item["bbox"] = [[_num(v) for v in lo], [_num(v) for v in hi]]
         spaces.append(item)
-    spaces = spaces[:20000]
+    space_count = len(info.spaces)
+    spaces = spaces[:LIST_LIMIT]
 
     portals = []
     for e in info.elements:
@@ -251,7 +254,8 @@ def building_metadata(
         seen_stair.add(e.global_id)
         portals.append({"ifcGlobalId": e.global_id, "type": "stair", "ifcClass": e.ifc_class,
                         "floor": floor_for(e.storey_id)})
-    portals = portals[:20000]
+    portal_count = len(portals)
+    portals = portals[:LIST_LIMIT]
 
     interactables = []
     for gid, cand in candidates.items():
@@ -280,7 +284,14 @@ def building_metadata(
             break
 
     mats = {k: {"libraryKey": k, "ifcNames": sorted(v)} for k, v in sorted(materials_used.items())}
-    qa = [{"code": i.code, "severity": i.severity, "elements": list(i.ifc_global_ids)} for i in issues[:5000]]
+    generated = inventory_issues(info, space_count=space_count, portal_count=portal_count,
+                                 emitted_spaces=len(spaces), emitted_portals=len(portals),
+                                 node_map=node_map, semantic_ids=semantic_ids,
+                                 geometry_ids=set(node_map or {}) | set(space_boxes or {}))
+    # Reserve room for inventory/completeness evidence even when source QA reaches the schema cap.
+    metadata_issues = generated + issues[:5000 - len(generated)]
+    qa = [{"code": i.code, "severity": i.severity, "elements": list(i.ifc_global_ids),
+           "message": i.message, "evidence": {"step": "qa", **i.evidence}} for i in metadata_issues]
 
     doc = {
         "schemaVersion": "fet3d.building/1",

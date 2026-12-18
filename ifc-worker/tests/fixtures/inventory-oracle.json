@@ -1,0 +1,9 @@
+{
+  "kind": "synthetic",
+  "fixture": "tests/test_inventory.py::inventory_fixture",
+  "source": "Hand-counted construction: existing sample has 2 storeys, 2 spaces, 3 doors and 1 stair; add basement and roof, 3 flights, 1 ramp and 1 ramp flight.",
+  "expectedCounts": {"storeys": 4, "spaces": 2, "doors": 3, "stairs": 1, "stairFlights": 3, "ramps": 1, "rampFlights": 1},
+  "expectedGrouping": {"explicitStairGroups": 1, "flightsInGroup": 2, "ungroupedFlights": 1},
+  "limits": [19999, 20000, 20001],
+  "realModelHumanReviewed": false
+}
