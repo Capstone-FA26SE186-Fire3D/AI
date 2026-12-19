@@ -53,6 +53,8 @@ class IfcModelInfo:
     storeys: list[Storey] = field(default_factory=list)
     spaces: list[SpaceInfo] = field(default_factory=list)
     elements: list[Element] = field(default_factory=list)
+    # Source relationships only; proximity, names and containment never imply a stair group.
+    stair_flights: dict[str, list[str]] = field(default_factory=dict)
 
 
 def _check_step_header(path: Path) -> None:
@@ -171,4 +173,12 @@ def read_model(path: Path) -> tuple[ifcopenshell.file, IfcModelInfo]:
                 type_class=t.is_a() if t is not None else None,
             )
         )
-    return model, IfcModelInfo(model.schema, app, scale, storeys, spaces, elements)
+    stair_flights: dict[str, list[str]] = {}
+    for rel in model.by_type("IfcRelAggregates"):
+        parent = rel.RelatingObject
+        if parent is not None and parent.is_a("IfcStair"):
+            flights = stair_flights.setdefault(parent.GlobalId, [])
+            for child in rel.RelatedObjects or ():
+                if child.is_a("IfcStairFlight") and child.GlobalId not in flights:
+                    flights.append(child.GlobalId)
+    return model, IfcModelInfo(model.schema, app, scale, storeys, spaces, elements, stair_flights)

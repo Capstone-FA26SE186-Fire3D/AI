@@ -87,7 +87,10 @@ def test_building_metadata_shape(tmp_path: Path):
     door = [p for p in md["portals"] if p["ifcGlobalId"] == ids["door_ext"]][0]
     assert door["type"] == "door" and door["isExternal"] is True and door["exitInferred"] is True
     assert md["materials"]["wall.plaster"] == {"libraryKey": "wall.plaster", "ifcNames": ["Plaster"]}
-    assert md["qaIssues"] == [{"code": "IFC_LOW_CONFIDENCE_DEVICE", "severity": "Warning", "elements": [ids["ext_1"]]}]
+    assert next(q for q in md["qaIssues"] if q["code"] == "IFC_LOW_CONFIDENCE_DEVICE") == {
+        "code": "IFC_LOW_CONFIDENCE_DEVICE", "severity": "Warning", "elements": [ids["ext_1"]],
+        "message": "x", "evidence": {"step": "qa"}}
+    assert next(q for q in md["qaIssues"] if q["code"] == "IFC_INVENTORY_SUMMARY")["evidence"]["counts"]["doors"] == 3
     assert "revisionId" not in md
 
 

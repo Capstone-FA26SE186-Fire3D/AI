@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Callable, Literal
 
 from worker.config import toolchain_version
+from worker.errors import WorkerStepError, call_step, failure_reason
 from worker.gate_client import ClaimResult, GateClient, GateError
 
 log = logging.getLogger("ifc-worker")
@@ -65,9 +66,9 @@ class JobRunner:
                     if _is_stale(exc, renew=True):
                         stale.set()
                         return
-                    log.warning("renew failed: %s", exc)
+                    log.warning("renew failed: %s", failure_reason(exc))
                 except Exception:  # noqa: BLE001
-                    log.exception("renew failed")
+                    log.warning("renew failed: IFC_GATE_RENEW_FAILED")
 
         thread = threading.Thread(target=renew_loop, daemon=True)
         thread.start()
@@ -77,12 +78,12 @@ class JobRunner:
             log.warning("job %s: lease lost, aborting", job_id)
         except GateError as exc:
             if _is_stale(exc):
-                log.warning("job %s: lease lost (%s)", job_id, exc)
+                log.warning("job %s: lease lost", job_id)
             else:
-                self._safe_fail(job_id, claim, str(exc), stale)
+                self._safe_fail(job_id, claim, failure_reason(exc), stale)
         except Exception as exc:  # noqa: BLE001
-            log.exception("job %s failed", job_id)
-            self._safe_fail(job_id, claim, f"{type(exc).__name__}: {exc}", stale)
+            log.error("job %s failed: %s", job_id, failure_reason(exc))
+            self._safe_fail(job_id, claim, failure_reason(exc), stale)
         finally:
             stop.set()
             thread.join(timeout=5)
@@ -93,7 +94,7 @@ class JobRunner:
         try:
             self._gate.fail(job_id, claim.attempt_id, claim.lease_token, reason[:1000])
         except Exception:  # noqa: BLE001
-            log.exception("fail call failed")
+            log.warning("fail call failed: IFC_GATE_FAIL_FAILED")
 
     def _execute(self, job_id: str, claim: ClaimResult, stale: threading.Event) -> None:
         def check():
@@ -106,17 +107,17 @@ class JobRunner:
             src = tmp_path / "source.ifc"
             out_dir = tmp_path / "out"
             out_dir.mkdir()
-            self._storage.download(claim.source_key, src, self._settings.max_source_bytes)
+            call_step("download", "IFC_DOWNLOAD_FAILED", self._storage.download, claim.source_key, src, self._settings.max_source_bytes)
             check()
             if sha256_file(src) != claim.source_hash.lower():
-                self._safe_fail(job_id, claim, "Source hash mismatch", stale)
+                self._safe_fail(job_id, claim, str(WorkerStepError("IFC_SOURCE_HASH_MISMATCH", "verify", message="Source hash mismatch.")), stale)
                 return
-            outputs = self._process(src, out_dir, claim)
+            outputs = call_step("process", "IFC_WORKER_FAILED", self._process, src, out_dir, claim)
             check()
             last_hash = None
             for o in outputs:
                 key = claim.output_prefix + o.path.name
-                self._storage.upload(key, o.path, o.content_type)
+                call_step("upload", "IFC_UPLOAD_FAILED", self._storage.upload, key, o.path, o.content_type)
                 check()
                 res = self._gate.register_output(job_id, claim.attempt_id, claim.lease_token, {
                     "artifactType": o.artifact_type, "objectKey": key,

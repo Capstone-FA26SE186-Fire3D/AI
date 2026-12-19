@@ -19,6 +19,7 @@ class QaIssue:
     severity: Severity
     message: str
     ifc_global_ids: list[str] = field(default_factory=list)
+    evidence: dict = field(default_factory=dict)
 
 
 def run_qa(

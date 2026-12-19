@@ -52,6 +52,28 @@ bằng đầu ra mới của `python -m worker.config`.
 
 ## Metadata cho Unity
 
+Worker inventory is carried in `qaIssues` as `IFC_INVENTORY_SUMMARY` with
+`evidence.schemaVersion = fet3d.ifc-inventory/1` and `source = worker`. Counts cover
+the full source, separately for storeys, spaces, doors, stairs, stair flights,
+ramps and ramp flights. A door is a candidate, never a confirmed exit. Stair
+groups use only direct `IfcRelAggregates` links to `IfcStairFlight`; no name,
+proximity or floor inference is used. Group and flight ID lists are bounded at
+100 with count/completeness fields.
+
+The existing space and portal lists remain capped at 20000. Inventory `lists`
+reports source count, emitted count and completeness; `IFC_METADATA_LIST_TRUNCATED`
+warns when rows were omitted. Portal source count means eligible runtime portal
+rows before the cap (doors plus stairs/ramps with matching GLB nodes), not the
+number of physical stairs. Use inventory class counts for source quantities.
+Mapping QA reports absent geometry and semantic entries without inventing mesh
+nodes or changing portal IDs. A missing inventory in older artifacts means
+unknown, not zero. Metadata root schemas and versions remain unchanged.
+
+Fatal worker failures use a JSON reason with stable `code`, `step`, `message` and
+valid supplied GlobalIds when available. Raw tool exceptions (paths, signed URLs
+or user details) are excluded. Revision and attempt correlation remain supplied
+by the existing processing gate, and an unverified floor is never reported.
+
 `building_metadata.json` dùng cùng hệ tọa độ với GLB (mét, Y-up, tay phải, đã trừ cùng độ dịch gốc median như mesh; Unity tự lật X).
 
 - `spaces[].bbox = [[minX, minY, minZ], [maxX, maxY, maxZ]]` lấy từ hình học `IfcSpace`. Phòng không có hình học hợp lệ không có `bbox` và được báo `IFC_NO_BODY_GEOMETRY` (Warning); không tạo bbox giả. Unity dùng bbox để dựng vùng phòng và đèn phòng.

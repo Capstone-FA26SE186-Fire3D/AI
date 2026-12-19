@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from worker.blender import optimize_glb
+from worker.errors import WorkerStepError, call_step
 from worker.gate_client import ClaimResult
 from worker.pipeline.classify import Candidate, classify_element, classify_space, load_keywords
 from worker.pipeline.extract import read_model
@@ -34,12 +35,12 @@ def duplicate_global_ids(info) -> list[str]:
     return dupes
 
 
-class UnprocessableIfc(Exception):
+class UnprocessableIfc(WorkerStepError):
     """The source is not a readable IFC; no outputs are produced and the runner fails the attempt."""
 
     def __init__(self, code: str, message: str):
-        super().__init__(f"{code}: {message}")
-        self.issue = {"severity": "Error", "code": code, "message": message}
+        super().__init__(code, "read", message=message)
+        self.issue["severity"] = "Error"
 
 
 def issue_dict(i: QaIssue) -> dict:
@@ -47,6 +48,7 @@ def issue_dict(i: QaIssue) -> dict:
     ids = [g for g in i.ifc_global_ids if valid_global_id(g)][:100]
     if ids:
         d["ifcGlobalIds"] = ids
+    d["evidence"] = {"step": "qa", **i.evidence}
     return d
 
 
@@ -56,7 +58,9 @@ def process_ifc(source: Path, workdir: Path, claim: ClaimResult, settings=None) 
     except ValueError as exc:
         if "IFC_UNSUPPORTED_FORMAT" in str(exc):
             raise UnprocessableIfc("IFC_UNSUPPORTED_FORMAT", "Source is not a readable IFC STEP file.") from exc
-        raise
+        raise WorkerStepError("IFC_READ_FAILED", "read") from exc
+    except Exception as exc:
+        raise WorkerStepError("IFC_READ_FAILED", "read") from exc
 
     keywords = load_keywords(CONFIG / "keywords.v1.json")
     materials = load_keywords(CONFIG / "materials.v1.json")
@@ -69,8 +73,8 @@ def process_ifc(source: Path, workdir: Path, claim: ClaimResult, settings=None) 
         if c is not None:
             raw_candidates[el.global_id] = c
 
-    meshes, report = extract_meshes(model, info, materials)
-    space_raw, space_missing = extract_space_boxes(model, info)
+    meshes, report = call_step("geometry", "IFC_GEOMETRY_FAILED", extract_meshes, model, info, materials)
+    space_raw, space_missing = call_step("space-geometry", "IFC_SPACE_GEOMETRY_FAILED", extract_space_boxes, model, info)
     report.missing_body.extend(space_missing)  # QA IFC_NO_BODY_GEOMETRY (Warning); no bbox is written
 
     # Placements of candidates (GLB metres, before recentring).
@@ -93,9 +97,9 @@ def process_ifc(source: Path, workdir: Path, claim: ClaimResult, settings=None) 
 
     workdir = Path(workdir)
     glb_path = workdir / "preview.glb"
-    node_map = build_glb(meshes, info.storeys, glb_path)
+    node_map = call_step("glb", "IFC_GLB_FAILED", build_glb, meshes, info.storeys, glb_path)
     if settings is not None and settings.blender_path:
-        optimize_glb(glb_path, settings)  # optional lightmap UVs; runner hashes the final file
+        call_step("blender", "IFC_BLENDER_FAILED", optimize_glb, glb_path, settings)
 
     # Interactable positions: mesh bbox, else placement origin; none -> not a candidate.
     mesh_by_id = {m.global_id: m for m in meshes}
@@ -166,20 +170,31 @@ def process_ifc(source: Path, workdir: Path, claim: ClaimResult, settings=None) 
         note(gid)
     for gid in candidates:
         note(gid)
+    for el in info.elements:
+        if el.ifc_class in ("IfcDoor", "IfcDoorStandardCase", "IfcStair", "IfcStairFlight", "IfcRamp", "IfcRampFlight"):
+            note(el.global_id)
     for i in issues:
         for gid in i.ifc_global_ids:
             note(gid)
 
     qa_ids = [g for i in issues for g in i.ifc_global_ids]
-    geo_md = geometry_metadata(info, info.storeys, node_map, extra_ids, origin_offset=offset,
+    geo_md = call_step("metadata", "IFC_METADATA_FAILED", geometry_metadata,
+                               info, info.storeys, node_map, extra_ids, origin_offset=offset,
                                candidate_ids=list(candidates), qa_ids=qa_ids)
-    bld_md = building_metadata(info, candidates, positions, materials_used, issues, claim.source_hash, rotations,
-                               space_boxes=space_boxes, node_map=node_map)
+    bld_md = call_step("metadata", "IFC_METADATA_FAILED", building_metadata,
+                               info, candidates, positions, materials_used, issues, claim.source_hash, rotations,
+                               space_boxes=space_boxes, node_map=node_map,
+                               semantic_ids={entry["ifcGlobalId"] for entry in geo_md["semanticMapping"]})
 
     bld_path = workdir / "building_metadata.json"
     bld_path.write_text(json.dumps(bld_md, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
     issue_list = [issue_dict(i) for i in issues]
+    generated_codes = {"IFC_INVENTORY_SUMMARY", "IFC_METADATA_LIST_TRUNCATED", "IFC_MAPPING_INCOMPLETE", "IFC_STAIR_GROUPING_INCOMPLETE"}
+    for item in bld_md["qaIssues"]:
+        if item["code"] in generated_codes:
+            issue_list.append({key: value for key, value in item.items() if key != "elements"} |
+                              ({"ifcGlobalIds": item["elements"]} if item["elements"] else {}))
     log.info("processed IFC: %d meshes, %d candidates, outcome %s", len(meshes), len(candidates), result)
     return [
         OutputFile(path=glb_path, artifact_type="preview_glb", schema_version="fet3d.editor/1", metadata=geo_md,

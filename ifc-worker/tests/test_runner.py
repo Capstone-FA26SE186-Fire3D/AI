@@ -73,7 +73,7 @@ def test_runner_fails_on_source_hash_mismatch(tmp_path):
     called = []
     JobRunner(gate, storage, settings(), lambda *a: called.append(1) or []).run("j1", claim("0" * 64))
     assert [a for a, _ in calls] == ["fail"]
-    assert calls[0][1]["reason"] == "Source hash mismatch" and not called
+    assert json.loads(calls[0][1]["reason"])["code"] == "IFC_SOURCE_HASH_MISMATCH" and not called
 
 
 def test_runner_fails_on_exception(tmp_path):
@@ -84,7 +84,8 @@ def test_runner_fails_on_exception(tmp_path):
 
     JobRunner(gate, storage, settings(), boom).run("j1", claim())
     fail = [b for a, b in calls if a == "fail"][0]
-    assert len(fail["reason"]) == 1000
+    failure = json.loads(fail["reason"])
+    assert failure == {"code": "IFC_WORKER_FAILED", "step": "process", "message": "IFC worker step failed."}
 
 
 def test_runner_stops_on_stale_attempt(tmp_path):
@@ -115,3 +116,35 @@ def test_runner_fails_on_non_stale_conflict(tmp_path):
     JobRunner(gate, storage, settings(), process_two).run("j1", claim())
     fails = [b for a, b in calls if a == "fail"]
     assert len(fails) == 1 and "OUTPUT_CONFLICT" in fails[0]["reason"]
+
+
+def test_runner_sanitizes_private_exception_details_and_preserves_supplied_ids(tmp_path):
+    from worker.errors import WorkerStepError
+
+    gate, storage, calls, _ = setup(tmp_path, ok_handler)
+
+    def boom(*args):
+        try:
+            raise RuntimeError(r"C:\Users\private-user\model.ifc https://storage/source?sig=secret")
+        except RuntimeError as cause:
+            raise WorkerStepError("IFC_GEOMETRY_FAILED", "geometry", ["0" * 22, "bad/path"]) from cause
+
+    JobRunner(gate, storage, settings(), boom).run("j1", claim())
+    fail = next(b for a, b in calls if a == "fail")
+    failure = json.loads(fail["reason"])
+    assert failure == {"code": "IFC_GEOMETRY_FAILED", "step": "geometry", "message": "IFC worker step failed.", "ifcGlobalIds": ["0" * 22]}
+    assert not any(value in fail["reason"] for value in ("private-user", "storage", "secret", "floor"))
+
+
+def test_register_output_keeps_nested_inventory_evidence(tmp_path):
+    gate, storage, calls, _ = setup(tmp_path, ok_handler)
+    evidence = {"schemaVersion": "fet3d.ifc-inventory/1", "source": "worker", "counts": {"doors": 20001}}
+
+    def process(src, out, c):
+        outputs = process_two(src, out, c)
+        outputs[0].issues = [{"code": "IFC_INVENTORY_SUMMARY", "severity": "Info", "message": "Inventory", "evidence": evidence}]
+        return outputs
+
+    JobRunner(gate, storage, settings(), process).run("j1", claim())
+    output = next(b["output"] for a, b in calls if a == "outputs")
+    assert output["issues"][0]["evidence"] == evidence
