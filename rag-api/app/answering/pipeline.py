@@ -123,8 +123,6 @@ def ground(
         chunks = chunks[:-1]
         est_in = estimate(chunks) if chunks else 0
     if not chunks:
-        if _needs_detail(req):
-            raise refuse("AI_HISTORY_RESTATE", "Bạn gửi tên tài liệu hoặc nội dung cần giải thích giúp mình nhé.")
         return _terminal(req, "InsufficientEvidence", NO_SOURCE, limitations + ["Hạn mức không đủ để xử lý."], None)
 
     payload = payload_for(chunks)
