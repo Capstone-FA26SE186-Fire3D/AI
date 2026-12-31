@@ -91,3 +91,10 @@ def test_token_quota_counts_both_calls_and_can_skip():
 def test_prompt_keeps_the_scope_rules():
     for phrase in ("off_topic", "114", "chứng nhận", "TCVN"):
         assert phrase in GENERAL_PROMPT
+
+
+def test_general_replies_are_concise_without_losing_the_scope_limit():
+    assert "nguyên nhân trước" in GENERAL_PROMPT
+    assert "Chỉ đánh số" in GENERAL_PROMPT
+    assert "tham khảo chung" in GENERAL_PROMPT
+    assert "FET3D" in OFF_TOPIC

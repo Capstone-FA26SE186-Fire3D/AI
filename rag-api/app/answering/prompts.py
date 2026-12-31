@@ -141,11 +141,10 @@ _BASE = (
 )
 
 # How the answer field reads (answers only; drafts keep their own format).
-_ANSWER_STYLE = (
-    "Cách viết answer: câu đầu tiên trả lời thẳng vào câu hỏi, không mở đầu bằng \"Theo tài liệu\" hay "
-    "\"Theo thông tin được cung cấp\" (nguồn đã nằm ở citations); xưng hô với người hỏi là \"bạn\"; "
-    "khi có nhiều bước, viết mỗi bước trên một dòng riêng, đánh số 1., 2., 3.; câu ngắn, dễ hiểu; "
-    "độ dài vừa đủ, thường dưới 150 từ, trừ khi câu hỏi cần chi tiết hơn."
+ANSWER_STYLE = (
+    "Cách viết answer. Xưng mình, gọi người hỏi là bạn. Đáp thẳng, gọn, không lặp lời chào hay câu hỏi. "
+    "Hỏi vì sao thì nêu nguyên nhân trước. Chỉ đánh số 1., 2., 3. khi cần làm theo thứ tự. "
+    "Khi hỏi tiếp, tập trung vào ý mới. Nếu cần làm rõ, chỉ hỏi một điều còn thiếu."
 )
 
 
@@ -154,7 +153,7 @@ def system_prompt(audience: str, operation: str, context_kind: str | None) -> st
     if operation == "ScenarioDraft":
         parts.append(_DRAFT_RULES)
     else:
-        parts.append(_ANSWER_STYLE)
+        parts.append(ANSWER_STYLE)
     if audience == "trainee":
         parts.append("Người hỏi là học viên đang luyện tập; giải thích đơn giản, nói rõ việc cụ thể cần làm.")
     else:

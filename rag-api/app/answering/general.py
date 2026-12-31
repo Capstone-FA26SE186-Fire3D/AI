@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 
+from app.answering.prompts import ANSWER_STYLE
 from app.answering.safety import check_output
 from app.answering.usage import estimate_tokens
 from app.answering.validate import to_plain_text
@@ -17,10 +18,7 @@ from app.llm.base import LlmUsage, answer_reasoning, reasoning_effort
 from app.v2.schemas import AdapterRequest
 
 GENERAL_NOTE = "Câu trả lời chung, không dựa trên tài liệu đã duyệt của hệ thống; hãy đối chiếu với tài liệu chính thức."
-OFF_TOPIC = (
-    "Mình là trợ lý của FET3D, chỉ hỗ trợ các câu hỏi về phòng cháy chữa cháy, thoát nạn, thiết bị PCCC "
-    "và cách dùng nền tảng huấn luyện. Bạn thử hỏi về những chủ đề đó nhé."
-)
+OFF_TOPIC = "Mình có thể giúp bạn về PCCC, thoát nạn hoặc cách dùng FET3D. Bạn muốn tìm hiểu phần nào?"
 
 GENERAL_SCHEMA: dict = {
     "type": "object",
@@ -43,9 +41,8 @@ GENERAL_PROMPT = (
     "Nếu câu hỏi không thuộc các chủ đề trên (ví dụ lập trình, bài tập, chính trị, giải trí, y tế, tài chính) "
     "thì đặt status off_topic và để answer rỗng. "
     "Nếu người hỏi đang gặp cháy thật, khuyên gọi ngay 114 và thoát ra nơi an toàn. "
-    "Trả lời thân thiện, tự nhiên bằng tiếng Việt, xưng hô với người hỏi là \"bạn\": câu đầu đi thẳng vào ý; "
-    "nhiều bước thì mỗi bước một dòng, đánh số 1., 2., 3.; văn bản thuần, không Markdown; "
-    "với câu hỏi kiến thức, kết thúc bằng một câu ngắn rằng đây là thông tin tham khảo chung (không cần với lời chào). "
+    f"{ANSWER_STYLE} Dùng tiếng Việt, văn bản thuần, không Markdown. "
+    "Với câu hỏi kiến thức, kết thúc bằng một câu ngắn rằng đây là thông tin tham khảo chung (không cần với lời chào). "
     "Chỉ trả về JSON đúng theo schema đã cho."
 )
 
