@@ -80,7 +80,47 @@ Schema và fixture hợp đồng với BE nằm trong `contracts/` (xem `contrac
 `ENVIRONMENT=production`.** Ngoài `development`, app từ chối khởi động nếu thiếu `AI_API_KEY`, thiếu `KNOWLEDGE_DATABASE_URL`
 hoặc `DATABASE_URL` vẫn là SQLite (request store phải là PostgreSQL).
 
-### Hạn mức token (`quota_unit=tokens`)
+### Tính token theo yêu cầu của BE (`accounting.version=1`)
+
+Ba route v2 nhận `accounting` khi BE đã giữ token. Riêng Organization Answer và ScenarioDraft nhận thêm
+`supplement` do BE dựng từ hồ sơ được phép dùng và tối đa một cặp hỏi đáp. BE kiểm tra quyền, công trình và phiên bản
+trước khi gửi. AI chỉ đọc các trường cho phép. Dữ liệu khai báo, thay đổi giả định và lịch sử được đưa vào phần dữ liệu
+của câu hỏi. Chỉ các đoạn trích từ nguồn hiện tại mới được dùng làm dẫn chứng.
+
+**Cấu hình mặc định chưa bật.** Dùng `CHAT_PROVIDER=openai_compat` và `EMBED_PROVIDER=local`. Chỉ cấu hình các biến
+dưới đây sau khi kiểm tra gateway không thu phụ phí ngoài token và không tự gọi lại mô hình.
+
+| Biến trên dịch vụ AI | Cách kiểm tra |
+| --- | --- |
+| `METERED_MODEL` | Trùng `CHAT_MODEL`, `accounting.model` và tên thực trên biên nhận của gateway. |
+| `METERED_TOKENIZER_FILE` | File `tokenizer.json` cục bộ của đúng bản model chat. Bộ tách token của E5 chỉ dành cho tìm kiếm. |
+| `METERED_FRAMING_TOKENS` | Số token cố định gateway thêm vào hai tin nhắn system và user, bao gồm vai trò, dấu phân cách và phần đầu câu trả lời. Phải đo và đối chiếu với gateway trước khi dùng. |
+
+Nếu gateway không công bố tokenizer tương thích, có chi phí ngoài token hoặc không xác minh được phần đóng gói cố định,
+giữ trống cấu hình. Khởi động lại dịch vụ khi đổi file tokenizer. Yêu cầu có hợp đồng mới nhưng thiếu cấu hình
+bị từ chối trước khi gọi bằng `AI_CONTEXT_UNAVAILABLE`. Giữ chính sách cũ tại BE đến khi kiểm thử xong từng thao tác.
+
+1. AI chừa trước `max_output_tokens`, đếm cả hướng dẫn, schema, nguồn, BIM, nhãn và nội dung bổ sung. AI kiểm tra trần
+   chi phí theo đơn giá VND trên một triệu token. BE làm tròn và quyết toán theo số liệu thực.
+2. Mỗi phần bổ sung có trần riêng tối đa 500 token. Nếu thiếu chỗ, bỏ dần đoạn trích ít liên quan và giữ ít nhất một
+   đoạn. Nếu dữ liệu bắt buộc vẫn quá lớn, trả `AI_CONTEXT_TOO_LARGE`. Khi lịch sử không vừa, bỏ cả cặp. AI dùng
+   dấu hiệu ngôn ngữ và độ dài câu hỏi để phát hiện câu hỏi nối tiếp và yêu cầu viết lại bằng `AI_HISTORY_RESTATE`.
+3. Chỉ gửi một lần. Gateway phải trả ID, model, `prompt_tokens`, `completion_tokens`, `total_tokens` và
+   `prompt_tokens_details.cached_tokens` kể cả khi cache bằng 0. Token ngữ cảnh, lịch sử và cache đã nằm trong đầu vào.
+   POST thành công và GET theo ID trả cùng `usage`, gồm `accounting_version`, `calls`, `context_tokens`,
+   `history_tokens` và `history_pairs`.
+4. Timeout, thiếu biên nhận hoặc số token khác phép đếm khiến kết quả chưa xác định. Tra cứu
+   `GET /v2/requests/{request_id}`. Nếu vẫn 202, đối soát ở BE, không gửi lại với ID mới. Khi dịch vụ bị ngắt sau
+   khi đã lưu biên nhận nhưng trước khi lưu câu trả lời, tiến trình khôi phục trả `InsufficientEvidence` cùng biên nhận đó.
+   Dữ liệu nằm trong các cột JSON đã có. Không cần migration. Trước khi hạ phiên bản, xử lý hết yêu cầu đang chờ vì
+   bản cũ không hiểu dấu nhận diện của yêu cầu đã tính token.
+
+Chạy `python -m pytest -q tests/v2/test_metered.py` cùng PostgreSQL thử nghiệm như hướng dẫn bên dưới. Test dùng HTTP
+giả lập và tokenizer thử nghiệm. Trước khi bật trên production, kiểm tra riêng cơ chế đếm token, cache, lỗi timeout và
+biên nhận thực của gateway trên môi trường thử nghiệm. Nếu có sai lệch, dừng gửi yêu cầu mới có `accounting` từ BE
+và giữ dịch vụ AI v2 để tra cứu yêu cầu cũ.
+
+### Hạn mức token cũ (`quota_unit=tokens` khi thiếu `accounting`)
 
 Service ước lượng token input bảo thủ: `ceil(số ký tự / 2.5) + 300` (tiếng Việt ~2,5 ký tự/token; 300 token cố định cho system
 prompt/schema structured output), và chỉ dùng 85% phần còn lại sau output: ngân sách input =

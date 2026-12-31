@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     local_embed_threads: int = 0
     llm_timeout_seconds: float = 45
     max_output_tokens: int = 1500
+    # Opt in only for a verified model with local embeddings and no extra charges.
+    metered_model: str = ""
+    metered_tokenizer_file: str = ""
+    metered_framing_tokens: int | None = None
     # When no approved source fits a question (Answer/TraineeAnswer), answer everyday fire-safety and app questions
     # generally (still InsufficientEvidence, labelled as not source-based) and decline off-topic ones.
     general_answers: bool = False

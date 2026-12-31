@@ -7,6 +7,9 @@ still validates the fields, so a reply that is valid JSON but the wrong shape en
 import json
 import logging
 import time
+from functools import cached_property
+
+import httpx
 
 from jsonschema import Draft202012Validator
 from openai import OpenAI, RateLimitError
@@ -81,6 +84,13 @@ class CompatChatProvider:
         self._sleep = sleep
         self.chat_model = chat_model
         self.reasoning_effort = reasoning_effort
+
+    @cached_property
+    def metered_client(self):
+        # A 307/308 must not resend an accounted POST, even if the gateway redirects.
+        return self.client.with_options(
+            max_retries=0, http_client=httpx.Client(timeout=self.client.timeout, follow_redirects=False),
+        )
 
     def generate(self, system: str, payload: dict, schema: dict, max_output_tokens: int) -> tuple[dict, LlmUsage]:
         """One answer; when it misses required fields or has wrong types (or was cut off), asks once more with the
