@@ -130,13 +130,14 @@ class RequestStore:
             return False
         return True
 
-    def mark_processing(self, request_id: str) -> bool:
+    def mark_processing(self, request_id: str, claim_id: str | None = None) -> bool:
         """Received -> Processing; False when the row is missing or not Received."""
         now = _now()
         with self._engine.begin() as conn:
             result = conn.execute(
                 update(self._t)
-                .where(self._t.c.request_id == request_id, self._t.c.status == "Received")
+                .where(self._t.c.request_id == request_id, self._t.c.status == "Received",
+                       self._t.c.payload["claim_id"].as_string() == claim_id)
                 .values(
                     status="Processing",
                     processing_started_at=now,
@@ -159,6 +160,10 @@ class RequestStore:
             if row is None:
                 return
             total = dict(row.usage_total) if isinstance(row.usage_total, dict) else {}
+            if usage.get("accounting_version") == 1:
+                if total:
+                    raise ValueError("Duplicate metered receipt")
+                total = {k: v for k, v in usage.items() if k not in USAGE_SUM_FIELDS}
             for key in USAGE_SUM_FIELDS:
                 value = usage.get(key)
                 if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -190,9 +195,12 @@ class RequestStore:
             )
         return result.rowcount == 1
 
-    def delete(self, request_id: str) -> None:
+    def delete(self, request_id: str, claim_id: str | None = None) -> bool:
+        statement = delete(self._t).where(self._t.c.request_id == request_id)
+        if claim_id is not None:
+            statement = statement.where(self._t.c.payload["claim_id"].as_string() == claim_id)
         with self._engine.begin() as conn:
-            conn.execute(delete(self._t).where(self._t.c.request_id == request_id))
+            return conn.execute(statement).rowcount == 1
 
     def claim_stale(self, cutoff: datetime, exclude: Collection[str] = ()) -> RequestRecord | None:
         """Atomically take over one stale Processing row (compare-and-set), skipping `exclude` ids."""
@@ -201,6 +209,9 @@ class RequestStore:
         query = (
             select(t.c.request_id, t.c.processing_started_at)
             .where(t.c.status == "Processing", t.c.processing_started_at < cutoff)
+            # An unknown metered outcome must stay pending without consuming recovery attempts.
+            .where(t.c.payload["metered_digest"].as_string().is_(None)
+                   | (t.c.usage_total["accounting_version"].as_integer() == 1))
             .order_by(t.c.processing_started_at)
         )
         if exclude:

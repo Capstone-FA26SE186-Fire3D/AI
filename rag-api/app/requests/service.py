@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import json
 import logging
 import threading
+from uuid import uuid4
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
@@ -103,8 +106,17 @@ class RequestService:
             return _refusal(exc)
         return None
 
-    def _dedup(self, rec: RequestRecord, input_hash: str) -> tuple[int, dict]:
-        if rec.input_hash != input_hash:
+    @staticmethod
+    def _payload(req: AdapterRequest) -> dict:
+        if not req.accounting:
+            return req.model_dump(mode="json", by_alias=True, exclude={"accounting", "supplement"})
+        # No replay of a dispatched metered request. Do not persist the prompt or prior pair.
+        payload = req.model_dump(mode="json", by_alias=True, exclude_none=True, exclude={"attempt"})
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        return {"metered_digest": hashlib.sha256(encoded).hexdigest(), "response_type": req.response_type}
+
+    def _dedup(self, rec: RequestRecord, req: AdapterRequest, payload: dict) -> tuple[int, dict]:
+        if rec.input_hash != req.input_hash or rec.payload.get("metered_digest") != payload.get("metered_digest"):
             return 409, error("AI_REQUEST_CONFLICT", "request_id was already used with a different input")
         if rec.status == "Completed" and rec.response is not None:
             return 200, rec.response
@@ -131,36 +143,44 @@ class RequestService:
     def _submit_locked(self, req: AdapterRequest) -> tuple[int, dict]:
         rid = req.request_id
         try:
+            payload = self._payload(req)
             existing = self.store.get(rid)
             if existing is not None:
-                return self._dedup(existing, req.input_hash)
-            payload = req.model_dump(mode="json", by_alias=True)
+                return self._dedup(existing, req, payload)
+            # Another process may purge a stale Received row and reuse the same request ID.
+            claim_id = uuid4().hex
+            payload["claim_id"] = claim_id
             if not self.store.insert_received(rid, req.operation, req.audience, req.input_hash, payload):
                 existing = self.store.get(rid)  # lost the PK race
                 if existing is None:
                     return _in_progress()
-                return self._dedup(existing, req.input_hash)
+                return self._dedup(existing, req, payload)
         except Exception:
             log.exception("request store unavailable", extra={"request_id": rid})
             return _unavailable()
 
         # Row is ours and Received: no provider side-effect yet, so failures delete it.
         try:
+            if req.accounting:
+                from app.answering.metered import check_gateway
+
+                check_gateway(req, self.deps.provider, self.deps.settings)
             prepared = self.resolver.prepare(req.sources)
             if prepared.knowledge_ids or prepared.inline_chunks:
                 # Before mark_processing: a quota error here deletes the row and returns a retryable 503
                 # instead of an unknown outcome after Processing.
                 prepared.query_embedding = embed_query(self.resolver.provider, req.input.text)
-            if not self.store.mark_processing(rid):
+            if not self.store.mark_processing(rid, claim_id):
                 # Purged/changed underneath us; nothing was sent to a provider.
                 log.warning("mark_processing lost the row", extra={"request_id": rid})
                 return _unavailable()
         except AdapterRefusal as exc:
-            self._safe_delete(rid)
+            if not self._safe_delete(rid, claim_id) and req.accounting:
+                return _outcome_unknown()
             return _refusal(exc)
         except Exception:
-            log.exception("pre-processing failure", extra={"request_id": rid})
-            self._safe_delete(rid)
+            log.error("pre-processing failure", extra={"request_id": rid}, exc_info=not req.accounting)
+            self._safe_delete(rid, claim_id)
             return _unavailable()
 
         # Processing is committed: from here a provider call may have happened.
@@ -177,24 +197,24 @@ class RequestService:
         try:
             response = run_pipeline(req, prepared, deps)
         except RateLimited:
-            if settled:
-                log.exception("rate limited after a billed provider call", extra={"request_id": rid})
+            if settled or req.accounting:
+                log.error("rate limited with uncertain usage", extra={"request_id": rid})
                 return _outcome_unknown()
             # A 429 is a refusal before any generation: nothing was billed or produced, so the request is as if never
             # processed. Delete the row and return a retryable 503 (the BE retries) instead of an unknown outcome that
             # parks it for manual reconciliation.
             log.warning("provider rate limited before any billed call", extra={"request_id": rid})
-            self._safe_delete(rid)
+            self._safe_delete(rid, claim_id)
             return _unavailable()
         except AdapterRefusal as exc:
-            # Every AdapterRefusal raised by run_pipeline happens before provider.generate
-            # (quota-unit / BIM-pin checks; both are also pre-checked before INSERT), so no
-            # provider side-effect exists: delete the row and return the refusal instead of
-            # leaving a Processing row behind a definitive 4xx.
-            self._safe_delete(rid)
+            if settled:
+                return _outcome_unknown()
+            # Only pre-generation refusals can release the held quota.
+            if not self._safe_delete(rid, claim_id) and req.accounting:
+                return _outcome_unknown()
             return _refusal(exc)
         except Exception:
-            log.exception("pipeline failure after processing", extra={"request_id": rid})
+            log.error("pipeline failure after processing", extra={"request_id": rid}, exc_info=not req.accounting)
             return _outcome_unknown()
 
         try:
@@ -202,7 +222,7 @@ class RequestService:
             if not self.store.complete(rid, body, body["usage"]):
                 return self._completed_or_unknown(rid)
         except Exception:
-            log.exception("complete failed", extra={"request_id": rid})
+            log.error("complete failed", extra={"request_id": rid}, exc_info=not req.accounting)
             return _outcome_unknown()
         return 200, body
 
@@ -217,11 +237,12 @@ class RequestService:
 
         return dataclasses.replace(self.deps, on_usage=on_usage)
 
-    def _safe_delete(self, request_id: str) -> None:
+    def _safe_delete(self, request_id: str, claim_id: str) -> bool:
         try:
-            self.store.delete(request_id)
+            return self.store.delete(request_id, claim_id)
         except Exception:
             log.exception("delete failed", extra={"request_id": request_id})
+            return False
 
     # ---- GET lookup ------------------------------------------------------------------------
 
@@ -257,6 +278,11 @@ class RequestService:
         return completed
 
     def _recover_one(self, rec: RequestRecord) -> bool:
+        if rec.payload.get("metered_digest"):
+            # Only a recorded, complete receipt permits settlement after a crash.
+            if not (rec.usage_total or {}).get("calls"):
+                return False
+            return self._complete_terminal(rec, "AI_RESPONSE_INTERRUPTED")
         cap = self.deps.settings.recovery_max_attempts
         if rec.attempts > cap:
             # Never delete: a 404 would make BE refund although a provider call may have happened.
@@ -288,7 +314,7 @@ class RequestService:
         if response_type not in ("KnowledgeAnswer", "ScenarioDraft"):
             response_type = "KnowledgeAnswer"
         zero = {"provider_units": 0, "input_tokens": 0, "output_tokens": 0, "model_version": "none"}
-        usage = _sum_usage(rec.usage_total, zero)
+        usage = rec.usage_total if payload.get("metered_digest") else _sum_usage(rec.usage_total, zero)
         if isinstance(rec.usage_total, dict) and isinstance(rec.usage_total.get("model_version"), str):
             usage["model_version"] = rec.usage_total["model_version"]
         body = AdapterResponse(

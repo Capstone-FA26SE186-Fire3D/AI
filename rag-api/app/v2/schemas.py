@@ -7,7 +7,9 @@ from __future__ import annotations
 
 from typing import Any, Literal, NamedTuple
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
+
+from app.v2.accounting import Accounting, Call, Supplement
 
 
 class _Model(BaseModel):
@@ -126,6 +128,22 @@ class AdapterRequest(_Model):
     context: dict | None = None
     limits: Limits
     attempt: int = 1
+    accounting: Accounting | None = None
+    supplement: Supplement | None = None
+
+    @model_validator(mode="after")
+    def check_contract(self):
+        if self.accounting and self.limits.quota_unit != "tokens":
+            raise ValueError("Accounting v1 requires token units")
+        if self.supplement:
+            if not self.accounting or self.audience != "organization" or not self.organization_id:
+                raise ValueError("Only metered organization requests may use a supplement")
+            facts = self.supplement.context
+            if self.operation == "ScenarioDraft" and not facts:
+                raise ValueError("Draft history requires building context")
+            if facts and facts.revision_id and self.bim and facts.revision_id != self.bim.revision_id:
+                raise ValueError("Revision mismatch")
+        return self
 
 
 class Citation(_Model):
@@ -153,6 +171,15 @@ class Usage(_Model):
     input_tokens: int
     output_tokens: int
     model_version: str
+    accounting_version: Literal[1] | None = None
+    calls: list[Call] | None = None
+    context_tokens: int | None = Field(None, ge=0, le=500)
+    history_tokens: int | None = Field(None, ge=0, le=500)
+    history_pairs: int | None = Field(None, ge=0, le=1)
+
+    @model_serializer(mode="wrap")
+    def omit_unused_fields(self, handler):
+        return {key: value for key, value in handler(self).items() if value is not None}
 
 
 class ScenarioDraftOut(_Model):
