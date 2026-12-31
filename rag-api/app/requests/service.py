@@ -15,7 +15,7 @@ from psycopg import OperationalError as PgUnavailable
 
 from app.answering.pipeline import PipelineDeps, run_pipeline
 from app.answering.usage import context_budget, to_usage
-from app.llm.base import LlmUsage, RateLimited, embed_query
+from app.llm.base import LlmUsage, ProviderError, RateLimited, embed_query
 from app.requests.store import USAGE_SUM_FIELDS, RequestRecord, RequestStore
 from app.sources.resolver import SourceResolver
 from app.v2.errors import AdapterRefusal, refuse
@@ -194,11 +194,17 @@ class RequestService:
                 from app.answering.metered import check_gateway
 
                 check_gateway(req, self.deps.provider, self.deps.settings)
+                facts = req.supplement.context if req.supplement else None
+                if facts and facts.selected_changes and facts.selected_changes.has_markup():
+                    # Return a confirmed refusal only through abort_preparation after claiming this ID.
+                    raise refuse("AI_CONTEXT_UNAVAILABLE", "Selected changes must contain plain text")
             try:
                 prepared = self.resolver.prepare(req.sources)
                 if prepared.knowledge_ids or prepared.inline_chunks:
                     prepared.query_embedding = embed_query(self.resolver.provider, req.input.text)
-            except (TimeoutError, httpx.TimeoutException, PgUnavailable):
+            # LocalEmbeddingProvider wraps load/inference errors (including timeouts).
+            # This catch must never cover generation or an uncertain dispatch claim.
+            except (TimeoutError, httpx.TimeoutException, PgUnavailable, ProviderError):
                 if req.accounting:
                     raise refuse("AI_SOURCE_UNAVAILABLE", "Could not prepare the selected sources") from None
                 raise

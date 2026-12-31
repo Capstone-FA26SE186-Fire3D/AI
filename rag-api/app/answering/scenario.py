@@ -15,6 +15,7 @@ from app.answering.prompts import (
     DOOR_STATES, DRAFT_SCHEMA, SITUATION_AUDIENCES, SITUATION_EQUIPMENT, WORKING_HOURS, bim_summary,
     usable_capabilities,
 )
+from app.answering.safety import normalize
 from app.answering.usage import to_usage
 from app.answering.validate import clean_list, to_plain_text
 from app.sources.resolver import PreparedSources
@@ -107,7 +108,7 @@ def _object_invalid(obj: dict) -> bool:
     return any(True for _ in _VALIDATOR.iter_errors({"schemaVersion": "fet3d.editor/1", "objects": [obj]}))
 
 
-def build_state(model_state: dict, bim: BimPin) -> tuple[dict, list[str]]:
+def build_state(model_state: dict, bim: BimPin, *, selected: dict | None = None) -> tuple[dict, list[str]]:
     limitations: list[str] = []
     ms = model_state if isinstance(model_state, dict) else {}
     state: dict = {
@@ -137,7 +138,7 @@ def build_state(model_state: dict, bim: BimPin) -> tuple[dict, list[str]]:
             state["modePolicy"] = {"allowedModes": modes}
 
     if bim.infrastructure is not None:
-        limitations.extend(_situation_fields(ms, state))
+        limitations.extend(_situation_fields(ms, state, selected or {}))
 
     caps = usable_capabilities(bim.runtime)
     objects: list[dict] = []
@@ -175,7 +176,7 @@ _ASSUMPTION_LIMITS = {"time": 100, "location": 500, "cause": 500}
 _SITUATION_FIELD_NAMES = {"audience": "đối tượng luyện tập", "workingHours": "trong giờ hay ngoài giờ", "assumption": "giả định tình huống"}
 
 
-def _situation_fields(ms: dict, state: dict) -> list[str]:
+def _situation_fields(ms: dict, state: dict, selected: dict) -> list[str]:
     """Copies the PC06 fields the model filled correctly into state; one limitation per field the user still has to fill."""
     missing: list[str] = []
     if ms.get("audience") in SITUATION_AUDIENCES:
@@ -189,7 +190,8 @@ def _situation_fields(ms: dict, state: dict) -> list[str]:
     raw = ms.get("assumption") if isinstance(ms.get("assumption"), dict) else {}
     assumption: dict = {}
     for key, limit in _ASSUMPTION_LIMITS.items():
-        text = to_plain_text(raw.get(key), limit)
+        # Validated editor values are plain text. The Markdown cleaner is for model output only.
+        text = selected.get(f"assumption.{key}") or to_plain_text(raw.get(key), limit)
         if text:
             assumption[key] = text
     people = raw.get("peoplePresent")
@@ -273,6 +275,28 @@ def apply_selected(raw: dict, selected: dict) -> tuple[dict, list[str]]:
     return out, changed
 
 
+_PEOPLE = re.compile(
+    r"\b(?:(?:so nguoi|people present)\s*(?:la|is|:|=)?\s*(\d{1,6})|"
+    r"(\d{1,6})\s*(?:nguoi|hoc vien|cu dan|nhan vien|people|persons|occupants))\b"
+)
+
+
+def _remove_stale_counts(state: dict, expected: int, narrative: list[str]) -> bool:
+    """Do not rewrite numbers in generated text. A floor or duration may have the same number."""
+    def conflict(text: str) -> bool:
+        return any(int(a or b) != expected for a, b in _PEOPLE.findall(normalize(text)))
+
+    stale = any(conflict(text) for text in narrative)
+    if conflict(state.get("name", "")):
+        del state["name"]
+        stale = True
+    for obj in state.get("objects", []):
+        if conflict(obj.get("label", "")):
+            del obj["label"]
+            stale = True
+    return stale
+
+
 def _selection_note(changes: list[str], selected: dict) -> str:
     names = [
         f"số người là {selected[key]}" if key == "assumption.peoplePresent" else _SELECTED_FIELDS[key]
@@ -319,7 +343,7 @@ def run_scenario_draft(
     changes = []
     if selected and bim.infrastructure is not None:
         raw, changes = apply_selected(raw, selected)
-    state, state_limits = build_state(raw, bim)
+    state, state_limits = build_state(raw, bim, selected=selected)
     if selected and bim.infrastructure is not None:
         # build_state may discard an entire incomplete assumption or strip invalid text.
         _, lost = apply_selected(state, selected)
@@ -334,6 +358,12 @@ def run_scenario_draft(
             if missing:
                 reason += " Hãy bổ sung " + ", ".join(missing) + "."
             return done(_terminal(req, "InsufficientEvidence", reason, [reason], g.llm))
+        people = "assumption.peoplePresent"
+        if people in selected:
+            prose = [notes, *p.assumptions, *p.limitations, state.get("learnerInstructions", ""),
+                     *state.get("learningObjectives", [])]
+            if _remove_stale_counts(state, selected[people], prose) and people not in changes:
+                changes.append(people)
     if changes or (selected and bim.infrastructure is None):
         # Do not return prose written for conflicting values, even in the learner instructions.
         notes = (_selection_note(changes, selected) if changes else

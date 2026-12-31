@@ -20,19 +20,21 @@ _DATA_RULE = (
 )
 _REFERENCE = re.compile(
     r"\b(?:(?:buoc|phan|y|muc|cau|doan|vi du|cach|diem|quy trinh|tai lieu|cau tra loi) "
-    r"(?:nay|do|tren|vua neu|vua roi|truoc|thu (?:\d+|nhat|hai|ba|tu|nam|sau|bay|tam|chin|muoi))"
-    r"|nhu tren|vua noi|truoc do|o tren|tiep tuc|previous answer|explain that|tell me more|"
+    r"(?:nay|do|tren|o tren|vua neu|vua roi|truoc|thu (?:\d+|nhat|hai|ba|tu|nam|sau|bay|tam|chin|muoi))"
+    r"|nhu tren|vua noi|truoc do|previous answer|explain that|tell me more|"
     r"(?:step|point|part) \d+|(?:first|second|last) (?:step|point|part))\b"
 )
 _NUMBERED = re.compile(r"\b(?:buoc|phan|y|muc|cau|doan) \d+\b")
 _CONTINUE = re.compile(
     r"(?:(?:ban|hay|vui long) )?(?:giai thich(?: ky)? them|noi ro hon|vi du nua|tiep di|tom gon lai|"
-    r"noi them|lam ro hon|continue|explain more|explain it)(?: giup (?:toi|minh)| nhe)?"
+    r"(?:noi|giai thich) (?:ky|ki) hon(?: nua)?|noi them|lam ro hon|tiep tuc|continue|explain more|explain it|"
+    r"(?:(?:the )?con )?(?:cai|y|phan|buoc) thu (?:\d+|nhat|hai|ba|tu|nam|sau|bay|tam|chin|muoi))"
+    r"(?: giup (?:toi|minh)| nhe| di| thi sao)?"
 )
 
 
 def needs_history(question: str) -> bool:
-    """Only consulted when a requested pair cannot fit. Keep the original question intact."""
+    """Match references and standalone continuations without changing the original question."""
     text = re.sub(r"[^a-z0-9]+", " ", normalize(question)).strip()
     if _REFERENCE.search(text) or _CONTINUE.fullmatch(text):
         return True

@@ -581,3 +581,125 @@ def test_follow_up_without_a_valid_source_keeps_the_receipt_and_asks_for_detail(
     assert response["usage"]["history_pairs"] == 1
     assert len(response["usage"]["calls"]) == len(gateway.calls) == 1
     assert gateway.client.get("/v2/requests/req-1").json() == response
+
+
+def test_local_embedder_wrapped_timeout_is_confirmed_before_dispatch(gateway, monkeypatch):
+    from app.llm.local_embedding import LocalEmbeddingProvider
+
+    class OfflineModel:
+        def embed(self, *_args, **_kwargs):
+            raise TimeoutError("private embedding timeout")
+
+    local = LocalEmbeddingProvider("offline", loader=lambda *_: OfflineModel())
+    with monkeypatch.context() as patch:
+        patch.setattr(gateway.provider, "embed_query", local.embed_query, raising=False)
+        response = gateway.post(request())
+    assert response.status_code == 422 and response.json()["code"] == "AI_SOURCE_UNAVAILABLE"
+    assert "private" not in response.text and "usage" not in response.json()
+    assert not gateway.calls and gateway.store.get("req-1") is None
+    assert gateway.post(request()).status_code == 200
+    assert len(gateway.calls) == 1
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("  Sảnh   A  ", "Sảnh A"),
+    ("Kho A < B", "Kho A < B"),
+    ("Kho A<B", "Kho A<B"),
+    ("Khu #2__Đông", "Khu #2__Đông"),
+])
+def test_editor_text_round_trip(gateway, value, expected):
+    gateway.change = _draft_reply
+    req = _locked_draft({"assumption.location": value})
+    response = gateway.post(req, "/v2/organization/scenario-draft")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "NeedsUserEdit"
+    assert body["scenario_draft"]["state"]["assumption"]["location"] == expected
+    sent = json.loads(gateway.calls[0]["messages"][1]["content"])
+    assert sent["building_context"]["data"]["selected_changes"]["assumption.location"] == expected
+    assert gateway.client.get("/v2/requests/req-1").json() == body
+    assert len(gateway.calls) == 1
+
+
+def test_markup_in_selected_text_returns_a_confirmed_refusal(gateway):
+    req = _locked_draft({"assumption.cause": "<b>abc</b>"})
+    response = gateway.post(req, "/v2/organization/scenario-draft")
+    assert response.status_code == 422 and response.json()["code"] == "AI_CONTEXT_UNAVAILABLE"
+    assert not gateway.calls and gateway.store.get("req-1") is None
+
+
+@pytest.mark.parametrize("model_count", [0, 50])
+def test_selected_count_overrides_conflicting_draft_prose(gateway, model_count):
+    def stale_text(result):
+        _draft_reply(result)
+        msg = result["choices"][0]["message"]
+        raw = json.loads(msg["content"])
+        raw["state"]["assumption"]["peoplePresent"] = model_count
+        raw["state"]["name"] = "Diễn tập có 50 người"
+        msg["content"] = json.dumps(raw)
+
+    gateway.change = stale_text
+    req = _locked_draft({"assumption.peoplePresent": 0})
+    body = gateway.post(req, "/v2/organization/scenario-draft").json()
+    assert body["scenario_draft"]["state"]["assumption"]["peoplePresent"] == 0
+    assert "50 người" not in str(body)
+    assert "0" in body["recommendation"] == body["scenario_draft"]["notes"]
+    assert gateway.client.get("/v2/requests/req-1").json() == body
+    assert len(gateway.calls) == len(body["usage"]["calls"]) == 1
+
+
+@pytest.mark.parametrize("text,dependent", [
+    ("Cửa ở trên tầng 3 có mấy cái?", False),
+    ("Tiếp tục học sau khi hết hạn gói được không?", False),
+    ("Cách sử dụng bình CO2 ở trên tầng 2 là gì?", False),
+    ("Nói kỹ hơn nữa đi", True), ("Noi ki hon nua di", True),
+    ("Thế còn cái thứ 2?", True), ("Tiep tuc", True),
+    ("Tôi muốn tiếp tục học bài số 2", False),
+    ("Thế còn cái thứ 2 trong tài liệu ABC?", False),
+    ("Giải thích ý ở trên", True), ("Giải thích kỹ hơn đi", True),
+])
+def test_history_phrases_with_oversized_pair(gateway, text, dependent):
+    extra = supplement()
+    extra["history"]["answer"] = "a" * 600
+    response = gateway.post(request(text=text, supplement=extra))
+    if dependent:
+        assert response.status_code == 422 and response.json()["code"] == "AI_HISTORY_RESTATE"
+        assert not gateway.calls and gateway.store.get("req-1") is None
+    else:
+        assert response.status_code == 200 and response.json()["usage"]["history_pairs"] == 0
+        assert len(gateway.calls) == 1
+        assert "previous_pair" not in json.loads(gateway.calls[0]["messages"][1]["content"])
+
+
+def test_matching_draft_preserves_instructions_and_unrelated_numbers(gateway):
+    def consistent(result):
+        _draft_reply(result)
+        msg = result["choices"][0]["message"]
+        raw = json.loads(msg["content"])
+        raw["state"]["name"] = "Diễn tập ở tầng 7"
+        raw["state"]["learnerInstructions"] = "Có 50 người ở tầng 7. Thời gian 90 giây."
+        msg["content"] = json.dumps(raw)
+
+    gateway.change = consistent
+    req = _locked_draft({"assumption.peoplePresent": 50})
+    body = gateway.post(req, "/v2/organization/scenario-draft").json()
+    state = body["scenario_draft"]["state"]
+    assert state["name"] == "Diễn tập ở tầng 7"
+    assert state["learnerInstructions"] == "Có 50 người ở tầng 7. Thời gian 90 giây."
+    assert body["recommendation"] == "Có 50 người"
+
+
+def test_selected_count_alone_overrules_a_stale_instruction(gateway):
+    def stale_instruction(result):
+        _draft_reply(result)
+        msg = result["choices"][0]["message"]
+        raw = json.loads(msg["content"])
+        raw["state"]["learnerInstructions"] = "Số người: 20"
+        msg["content"] = json.dumps(raw)
+
+    gateway.change = stale_instruction
+    body = gateway.post(_locked_draft({"assumption.peoplePresent": 50}),
+                        "/v2/organization/scenario-draft").json()
+    assert "Số người: 20" not in str(body)
+    assert body["scenario_draft"]["state"]["assumption"]["peoplePresent"] == 50
+    assert len(gateway.calls) == 1
