@@ -63,7 +63,6 @@ class GeminiProvider:
                 int(getattr(meta, "prompt_token_count", 0) or 0),
                 int(getattr(meta, "candidates_token_count", 0) or 0) + int(getattr(meta, "thoughts_token_count", 0) or 0),
                 response.model_version or self.chat_model,
-                int(getattr(meta, "cached_content_token_count", 0) or 0),
             )
         except (json.JSONDecodeError, TypeError) as exc:
             raise ProviderError("gemini returned non-JSON or empty output") from exc

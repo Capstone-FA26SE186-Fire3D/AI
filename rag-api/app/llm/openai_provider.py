@@ -29,10 +29,7 @@ class OpenAIProvider:
             )
             data = json.loads(response.output_text)
             usage = response.usage
-            return data, LlmUsage(
-                int(usage.input_tokens), int(usage.output_tokens), response.model,
-                int(getattr(getattr(usage, "input_tokens_details", None), "cached_tokens", 0) or 0),
-            )
+            return data, LlmUsage(int(usage.input_tokens), int(usage.output_tokens), response.model)
         except json.JSONDecodeError as exc:
             raise ProviderError("openai returned non-JSON output") from exc
         except Exception as exc:

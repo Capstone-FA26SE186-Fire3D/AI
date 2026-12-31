@@ -24,10 +24,6 @@ class Settings(BaseSettings):
     chat_base_url: str = ""
     chat_api_key: str = ""
     chat_model: str = ""
-    # Opt-in only. A tokenizer must be calibrated for the exact gateway model.
-    accounting_tokenizer_path: str = ""
-    accounting_tokenizer_model: str = ""
-    accounting_framing_tokens: int | None = None
     chat_reasoning_effort: str = "low"
     # Reasoning effort for answers (Answer, TraineeAnswer and general answers) when it should differ from drafts; unset
     # keeps CHAT_REASONING_EFFORT. "none" skips the gateway model's thinking tokens, which are billed and add latency.
@@ -39,6 +35,10 @@ class Settings(BaseSettings):
     local_embed_threads: int = 0
     llm_timeout_seconds: float = 45
     max_output_tokens: int = 1500
+    # Opt in only for a verified model with local embeddings and no extra charges.
+    metered_model: str = ""
+    metered_tokenizer_file: str = ""
+    metered_framing_tokens: int | None = None
     # When no approved source fits a question (Answer/TraineeAnswer), answer everyday fire-safety and app questions
     # generally (still InsufficientEvidence, labelled as not source-based) and decline off-topic ones.
     general_answers: bool = False

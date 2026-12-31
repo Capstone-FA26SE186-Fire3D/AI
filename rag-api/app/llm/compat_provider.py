@@ -7,6 +7,9 @@ still validates the fields, so a reply that is valid JSON but the wrong shape en
 import json
 import logging
 import time
+from functools import cached_property
+
+import httpx
 
 from jsonschema import Draft202012Validator
 from openai import OpenAI, RateLimitError
@@ -82,6 +85,13 @@ class CompatChatProvider:
         self.chat_model = chat_model
         self.reasoning_effort = reasoning_effort
 
+    @cached_property
+    def metered_client(self):
+        # A 307/308 must not resend an accounted POST, even if the gateway redirects.
+        return self.client.with_options(
+            max_retries=0, http_client=httpx.Client(timeout=self.client.timeout, follow_redirects=False),
+        )
+
     def generate(self, system: str, payload: dict, schema: dict, max_output_tokens: int) -> tuple[dict, LlmUsage]:
         """One answer; when it misses required fields or has wrong types (or was cut off), asks once more with the
         problem spelled out. Usage covers both calls; if the second call fails, the first answer and its usage stand."""
@@ -111,10 +121,6 @@ class CompatChatProvider:
                 self._sleep(delay)
         raise AssertionError("unreachable")
 
-    def generate_metered(self, system: str, payload: dict, schema: dict, max_output_tokens: int):
-        # No retries or schema-repair generation under a pinned budget.
-        return self._generate_once(system, payload, schema, max_output_tokens)
-
     def _generate_once(self, system: str, payload: dict, schema: dict, max_output_tokens: int) -> tuple[dict, LlmUsage]:
         override = current_reasoning_effort()
         effort = self.reasoning_effort if override is None else override
@@ -134,7 +140,6 @@ class CompatChatProvider:
                 int(getattr(usage, "prompt_tokens", 0) or 0),
                 int(getattr(usage, "completion_tokens", 0) or 0),
                 response.model or self.chat_model,
-                int(getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", 0) or 0),
             )
             try:
                 data = extract_json(response.choices[0].message.content or "")

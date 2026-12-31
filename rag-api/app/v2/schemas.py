@@ -7,9 +7,9 @@ from __future__ import annotations
 
 from typing import Any, Literal, NamedTuple
 
-from decimal import Decimal
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
-from pydantic import BaseModel, ConfigDict, Field, SerializeAsAny, model_validator
+from app.v2.accounting import Accounting, Call, Supplement
 
 
 class _Model(BaseModel):
@@ -114,75 +114,7 @@ class InputText(_Model):
     text: str = Field(min_length=1)
 
 
-class _Contract(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-
-class Accounting(_Contract):
-    version: int = Field(ge=1, le=1)
-    model: str = Field(min_length=1, max_length=120)
-    price_version: str = Field(min_length=1)
-    input_rate: Decimal = Field(strict=False, ge=0, le=10**9)
-    cached_rate: Decimal = Field(strict=False, ge=0, le=10**9)
-    output_rate: Decimal = Field(strict=False, ge=0, le=10**9)
-    max_calls: int = Field(ge=1, le=128)
-    max_output_tokens: int = Field(gt=0, le=100_000_000)
-    max_external_vnd: int = Field(ge=0)
-    max_cost_vnd: int = Field(ge=0)
-
-
-class PreviousAnswer(_Contract):
-    question: str = Field(min_length=1, max_length=16000)
-    answer: str = Field(min_length=1, max_length=16000)
-
-
-class Supplement(_Contract):
-    version: int = Field(ge=1, le=1)
-    context: dict[str, Any] | None = None
-    history: PreviousAnswer | None = None
-    max_context_tokens: int | None = Field(default=None, ge=1, le=500)
-    max_history_tokens: int | None = Field(default=None, ge=1, le=500)
-    max_generation_calls: int = Field(ge=1, le=1)
-
-    @model_validator(mode="after")
-    def validate_scope(self):
-        if not (self.context or self.history):
-            raise ValueError("Empty supplement")
-        for section, cap in ((self.context, self.max_context_tokens), (self.history, self.max_history_tokens)):
-            if (section is None) != (cap is None):
-                raise ValueError("Supply one limit for each section")
-        if self.context is not None:
-            allowed = {"source", "category", "floors", "building_version", "draft_etag", "plan",
-                       "selected_changes", "revision_id", "approved_version", "approved_item_count"}
-            if not self.context or self.context.keys() - allowed:
-                raise ValueError("Invalid building facts")
-            if self.history and "selected_changes" in self.context:
-                raise ValueError("Unsaved changes cannot use history")
-            for key, value in self.context.items():
-                if key in ("plan", "selected_changes"):
-                    fields = {"audience", "workingHours", "assumption.time", "assumption.location",
-                              "assumption.cause", "assumption.peoplePresent"}
-                    if not isinstance(value, dict) or value.keys() - fields or any(
-                        not isinstance(item, (str, int)) for item in value.values()
-                    ):
-                        raise ValueError("Invalid plan fields")
-                elif not isinstance(value, (str, int, float)):
-                    raise ValueError("Invalid field shape")
-        return self
-
-
 class AdapterRequest(_Model):
-    accounting: Accounting | None = None
-    supplement: Supplement | None = None
-
-    @model_validator(mode="after")
-    def validate_extension(self):
-        if self.accounting and self.limits.quota_unit != "tokens":
-            raise ValueError("Accounting requires tokens")
-        if self.supplement and (not self.accounting or self.audience != "organization" or not self.organization_id):
-            raise ValueError("Supplements require a metered organization request")
-        return self
-
     request_id: str
     audience: Literal["organization", "trainee"]
     operation: Literal["Answer", "ScenarioDraft", "TraineeAnswer"]
@@ -196,6 +128,22 @@ class AdapterRequest(_Model):
     context: dict | None = None
     limits: Limits
     attempt: int = 1
+    accounting: Accounting | None = None
+    supplement: Supplement | None = None
+
+    @model_validator(mode="after")
+    def check_contract(self):
+        if self.accounting and self.limits.quota_unit != "tokens":
+            raise ValueError("Accounting v1 requires token units")
+        if self.supplement:
+            if not self.accounting or self.audience != "organization" or not self.organization_id:
+                raise ValueError("Only metered organization requests may use a supplement")
+            facts = self.supplement.context
+            if self.operation == "ScenarioDraft" and not facts:
+                raise ValueError("Draft history requires building context")
+            if facts and facts.revision_id and self.bim and facts.revision_id != self.bim.revision_id:
+                raise ValueError("Revision mismatch")
+        return self
 
 
 class Citation(_Model):
@@ -223,24 +171,15 @@ class Usage(_Model):
     input_tokens: int
     output_tokens: int
     model_version: str
+    accounting_version: Literal[1] | None = None
+    calls: list[Call] | None = None
+    context_tokens: int | None = Field(None, ge=0, le=500)
+    history_tokens: int | None = Field(None, ge=0, le=500)
+    history_pairs: int | None = Field(None, ge=0, le=1)
 
-
-class ProviderCall(_Contract):
-    call_id: str = Field(min_length=1, max_length=120)
-    model: str
-    input_tokens: int
-    output_tokens: int
-    cached_input_tokens: int
-    system_retry: bool = False
-    external_vnd: int = 0
-
-
-class MeteredUsage(Usage):
-    accounting_version: Literal[1] = 1
-    calls: list[ProviderCall]
-    context_tokens: int
-    history_tokens: int
-    history_pairs: int
+    @model_serializer(mode="wrap")
+    def omit_unused_fields(self, handler):
+        return {key: value for key, value in handler(self).items() if value is not None}
 
 
 class ScenarioDraftOut(_Model):
@@ -260,7 +199,7 @@ class AdapterResponse(_Model):
     confidence: Literal["low", "medium", "high"]
     assumptions: list[str] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
-    usage: SerializeAsAny[Usage]
+    usage: Usage
 
 
 class RouteSpec(NamedTuple):

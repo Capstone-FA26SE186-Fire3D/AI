@@ -34,6 +34,8 @@ class PipelineDeps:
 
 
 def _terminal(req, status, recommendation, limits_text, llm: LlmUsage | None, assumptions=None) -> AdapterResponse:
+    if req.accounting and llm is None:
+        raise refuse("AI_CONTEXT_UNAVAILABLE", "No safe grounded generation available")
     return AdapterResponse(
         request_id=req.request_id, response_type=req.response_type, status=status,
         recommendation=recommendation, scenario_draft=None, bim_anchors=[], citations=[], rule_results=[],
@@ -67,18 +69,13 @@ def ground(
     """Safety check, scoped retrieval, budget trim and the provider call; a terminal response on any early exit."""
     limitations = list(prepared.limitations)
     blocked = check_request(req.input.text)
-    if blocked and req.accounting:
-        # BE requires a real call for every accounting report, including zero-charge replies.
-        raise refuse("AI_CONTEXT_UNAVAILABLE", blocked)
     if blocked:
         return _terminal(req, "RejectedBySafetyGate", blocked, limitations, None)
 
     chunks = retrieve(req.input.text, prepared, deps.index, deps.provider)
-    if not chunks and req.accounting:
-        raise refuse("AI_SOURCE_UNAVAILABLE", NO_SOURCE)
     if not chunks:
         return _terminal(req, "InsufficientEvidence", NO_SOURCE, limitations, None)
-    if budget is None and not req.accounting:
+    if budget is None:
         return _terminal(req, "InsufficientEvidence", NO_SOURCE, limitations + ["Hạn mức không đủ để xử lý."], None)
 
     context = req.context or {}
@@ -91,13 +88,12 @@ def ground(
         return build_payload(req.input.text, selected, extra, titles)
 
     if req.accounting:
-        from app.answering.metered import generate_once
+        from app.answering.metered import generate
 
-        with reasoning_effort(answer_reasoning(req.operation, deps.settings)):
-            raw, llm, selected = generate_once(req, deps, chunks, payload_for, system, schema)
+        raw, llm, chunks = generate(req, deps.provider, deps.settings, system, schema, chunks, payload_for)
         if deps.on_usage is not None:
             deps.on_usage(llm)
-        return Grounded(raw, llm, selected, limitations, prepared.pins)
+        return Grounded(raw, llm, chunks, limitations, prepared.pins)
 
     def estimate(selected):
         return estimate_tokens(system + json.dumps(payload_for(selected), ensure_ascii=False))
@@ -181,7 +177,7 @@ def _general_or(req: AdapterRequest, deps: PipelineDeps, terminal: AdapterRespon
 
 def run_pipeline(req: AdapterRequest, prepared: PreparedSources, deps: PipelineDeps) -> AdapterResponse:
     # Raises AI_QUOTA_UNIT_UNSUPPORTED before any provider call.
-    budget = context_budget(req.limits, deps.settings.max_output_tokens)
+    budget = req.limits.max_units if req.accounting else context_budget(req.limits, deps.settings.max_output_tokens)
     if req.operation == "ScenarioDraft":
         from app.answering.scenario import run_scenario_draft
 
