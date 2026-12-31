@@ -97,7 +97,7 @@ def _messages(req, system, schema, chunks, payload_for, tokenizer, settings):
 
     system_text = system + (_DATA_RULE if extra else "") + SCHEMA_RULE + _json(schema)
     base = count(system_text) + overhead
-    context = history = ""
+    context = ""
     ctx = hist = 0
     if extra and extra.context:
         context = _part("building_context", extra.context)
@@ -108,8 +108,9 @@ def _messages(req, system, schema, chunks, payload_for, tokenizer, settings):
     # Keep at least one grounded source. Never truncate BIM, selected changes or the question.
     while chunks:
         prefix = _json(payload_for(chunks))[:-1] + context
-        n = base + count(prefix + "}")
-        if fits(n):
+        user_text = prefix + "}"
+        expected = base + count(user_text)
+        if fits(expected):
             break
         chunks = chunks[:-1]
     else:
@@ -118,13 +119,17 @@ def _messages(req, system, schema, chunks, payload_for, tokenizer, settings):
     if extra and extra.history:
         candidate = _part("previous_pair", extra.history)
         size = count(candidate)
-        if 0 < size <= extra.max_history_tokens and fits(base + count(prefix + candidate + "}")):
-            history, hist = candidate, size
-        elif needs_history(req.input.text):
+        if 0 < size <= extra.max_history_tokens:
+            proposed = prefix + candidate + "}"
+            measured = base + count(proposed)
+            if fits(measured):
+                user_text, expected, hist = proposed, measured, size
+        if hist == 0 and needs_history(req.input.text):
             raise refuse("AI_HISTORY_RESTATE", "Bạn gửi lại phần muốn hỏi tiếp để mình giải thích đúng ý nhé.")
 
-    messages = [{"role": "system", "content": system_text}, {"role": "user", "content": prefix + history + "}"}]
-    return messages, chunks, ctx, hist, max_out, base + count(messages[1]["content"])
+    # Use the exact string measured above. Substring counts cannot predict boundary merges.
+    messages = [{"role": "system", "content": system_text}, {"role": "user", "content": user_text}]
+    return messages, chunks, ctx, hist, max_out, expected
 
 
 def generate(req, provider, settings, system, schema, chunks, payload_for, before_dispatch):

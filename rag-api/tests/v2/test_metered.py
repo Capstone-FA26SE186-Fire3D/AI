@@ -528,3 +528,33 @@ def test_history_cap_or_remaining_space_cannot_truncate_pair(gateway):
     req["request_id"] = "small"
     assert gateway.post(req).json()["code"] == "AI_HISTORY_RESTATE"
     assert len(gateway.calls) == 1
+
+
+@pytest.mark.parametrize("kind", ["plain", "history", "omit", "trim"])
+def test_user_message_counted_once(gateway, monkeypatch, kind):
+    from app.answering import metered
+
+    original = metered._tokenizer(gateway.settings.metered_tokenizer_file)
+    seen = []
+
+    class CountingTokenizer:
+        def encode(self, text, **kwargs):
+            seen.append(text)
+            return original.encode(text, **kwargs)
+
+    req = request(supplement=supplement()) if kind in ("history", "omit") else request()
+    if kind == "omit":
+        req["supplement"]["max_history_tokens"] = 1
+    if kind == "trim":
+        base = gateway.post(dict(req, request_id="measure")).json()["usage"]
+        req["limits"]["max_units"] = base["input_tokens"] + 699
+    monkeypatch.setattr(metered, "_tokenizer", lambda path: CountingTokenizer())
+    result = gateway.post(req)
+    assert result.status_code == 200
+    system, user = gateway.calls[-1]["messages"]
+    final = user["content"]
+    assert seen.count(final) == 1
+    assert result.json()["usage"]["input_tokens"] == len(final) + len(system["content"]) + 6
+    assert ("previous_pair" in json.loads(final)) == (kind == "history")
+    if kind == "trim":
+        assert len(json.loads(final)["chunks"]) == 1
