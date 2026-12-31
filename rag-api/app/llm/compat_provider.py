@@ -111,6 +111,10 @@ class CompatChatProvider:
                 self._sleep(delay)
         raise AssertionError("unreachable")
 
+    def generate_metered(self, system: str, payload: dict, schema: dict, max_output_tokens: int):
+        # No retries or schema-repair generation under a pinned budget.
+        return self._generate_once(system, payload, schema, max_output_tokens)
+
     def _generate_once(self, system: str, payload: dict, schema: dict, max_output_tokens: int) -> tuple[dict, LlmUsage]:
         override = current_reasoning_effort()
         effort = self.reasoning_effort if override is None else override
@@ -130,6 +134,7 @@ class CompatChatProvider:
                 int(getattr(usage, "prompt_tokens", 0) or 0),
                 int(getattr(usage, "completion_tokens", 0) or 0),
                 response.model or self.chat_model,
+                int(getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", 0) or 0),
             )
             try:
                 data = extract_json(response.choices[0].message.content or "")

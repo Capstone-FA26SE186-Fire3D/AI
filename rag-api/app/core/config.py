@@ -24,6 +24,10 @@ class Settings(BaseSettings):
     chat_base_url: str = ""
     chat_api_key: str = ""
     chat_model: str = ""
+    # Opt-in only. A tokenizer must be calibrated for the exact gateway model.
+    accounting_tokenizer_path: str = ""
+    accounting_tokenizer_model: str = ""
+    accounting_framing_tokens: int | None = None
     chat_reasoning_effort: str = "low"
     # Reasoning effort for answers (Answer, TraineeAnswer and general answers) when it should differ from drafts; unset
     # keeps CHAT_REASONING_EFFORT. "none" skips the gateway model's thinking tokens, which are billed and add latency.

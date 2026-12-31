@@ -15,6 +15,7 @@ from app.core.config import Settings
 from app.index.base import KnowledgeIndex
 from app.llm.base import LlmUsage, Provider, answer_reasoning, reasoning_effort
 from app.sources.resolver import PreparedSources
+from app.v2.errors import refuse
 from app.v2.schemas import AdapterRequest, AdapterResponse
 
 _REQUIRED = ("status", "answer", "citations", "assumptions", "limitations")
@@ -66,13 +67,18 @@ def ground(
     """Safety check, scoped retrieval, budget trim and the provider call; a terminal response on any early exit."""
     limitations = list(prepared.limitations)
     blocked = check_request(req.input.text)
+    if blocked and req.accounting:
+        # BE requires a real call for every accounting report, including zero-charge replies.
+        raise refuse("AI_CONTEXT_UNAVAILABLE", blocked)
     if blocked:
         return _terminal(req, "RejectedBySafetyGate", blocked, limitations, None)
 
     chunks = retrieve(req.input.text, prepared, deps.index, deps.provider)
+    if not chunks and req.accounting:
+        raise refuse("AI_SOURCE_UNAVAILABLE", NO_SOURCE)
     if not chunks:
         return _terminal(req, "InsufficientEvidence", NO_SOURCE, limitations, None)
-    if budget is None:
+    if budget is None and not req.accounting:
         return _terminal(req, "InsufficientEvidence", NO_SOURCE, limitations + ["Hạn mức không đủ để xử lý."], None)
 
     context = req.context or {}
@@ -83,6 +89,15 @@ def ground(
 
     def payload_for(selected):
         return build_payload(req.input.text, selected, extra, titles)
+
+    if req.accounting:
+        from app.answering.metered import generate_once
+
+        with reasoning_effort(answer_reasoning(req.operation, deps.settings)):
+            raw, llm, selected = generate_once(req, deps, chunks, payload_for, system, schema)
+        if deps.on_usage is not None:
+            deps.on_usage(llm)
+        return Grounded(raw, llm, selected, limitations, prepared.pins)
 
     def estimate(selected):
         return estimate_tokens(system + json.dumps(payload_for(selected), ensure_ascii=False))
@@ -143,7 +158,8 @@ def vet_text(req: AdapterRequest, text: object, p: Parsed) -> tuple[str, Adapter
 def _general_or(req: AdapterRequest, deps: PipelineDeps, terminal: AdapterResponse, used: LlmUsage | None) -> AdapterResponse:
     """Replaces a no-fitting-source InsufficientEvidence with a general answer when GENERAL_ANSWERS is on."""
     if (
-        not deps.settings.general_answers
+        req.accounting is not None
+        or not deps.settings.general_answers
         or terminal.status != "InsufficientEvidence"
         or terminal.recommendation != NO_SOURCE
         or any(l.startswith("Hạn mức") for l in terminal.limitations)

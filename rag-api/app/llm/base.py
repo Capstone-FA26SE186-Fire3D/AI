@@ -33,6 +33,10 @@ class LlmUsage:
     input_tokens: int
     output_tokens: int
     model_version: str
+    cached_input_tokens: int = 0
+    context_tokens: int = 0
+    history_tokens: int = 0
+    call_id: str | None = None
 
 
 class ProviderError(RuntimeError):

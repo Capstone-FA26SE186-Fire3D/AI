@@ -167,6 +167,9 @@ class RequestStore:
                     total[key] = prev + int(value)
             if isinstance(usage.get("model_version"), str):
                 total["model_version"] = usage["model_version"]
+            if usage.get("accounting_version") == 1:
+                # A metered request has exactly one generation. Keep its evidence intact on crash.
+                total = usage
             conn.execute(
                 update(t)
                 .where(t.c.request_id == request_id, t.c.status == "Processing")
@@ -200,7 +203,8 @@ class RequestStore:
         t = self._t
         query = (
             select(t.c.request_id, t.c.processing_started_at)
-            .where(t.c.status == "Processing", t.c.processing_started_at < cutoff)
+            .where(t.c.status == "Processing", t.c.processing_started_at < cutoff,
+                   t.c.payload["metered"].as_boolean().is_not(True))
             .order_by(t.c.processing_started_at)
         )
         if exclude:

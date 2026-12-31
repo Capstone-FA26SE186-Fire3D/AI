@@ -5,7 +5,7 @@ import math
 
 from app.llm.base import LlmUsage
 from app.v2.errors import refuse
-from app.v2.schemas import Limits, Usage
+from app.v2.schemas import Limits, MeteredUsage, ProviderCall, Usage
 
 _HUGE = 10**12
 
@@ -38,6 +38,16 @@ def to_usage(llm: LlmUsage | None, limits: Limits) -> Usage:
     if llm is None:
         return Usage(provider_units=0, input_tokens=0, output_tokens=0, model_version="none")
     units = llm.input_tokens + llm.output_tokens if limits.quota_unit == "tokens" else 1
+    if llm.call_id:
+        call = ProviderCall(
+            call_id=llm.call_id, model=llm.model_version, input_tokens=llm.input_tokens,
+            cached_input_tokens=llm.cached_input_tokens, output_tokens=llm.output_tokens,
+        )
+        return MeteredUsage(
+            provider_units=units, input_tokens=llm.input_tokens, output_tokens=llm.output_tokens,
+            model_version=llm.model_version, calls=[call], context_tokens=llm.context_tokens,
+            history_tokens=llm.history_tokens, history_pairs=int(llm.history_tokens > 0),
+        )
     return Usage(
         provider_units=units, input_tokens=llm.input_tokens, output_tokens=llm.output_tokens,
         model_version=llm.model_version,

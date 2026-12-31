@@ -134,7 +134,17 @@ class RequestService:
             existing = self.store.get(rid)
             if existing is not None:
                 return self._dedup(existing, req.input_hash)
-            payload = req.model_dump(mode="json", by_alias=True)
+            if req.accounting:
+                from app.answering.metered import check_contract
+
+                try:
+                    check_contract(req, self.deps)
+                except AdapterRefusal as exc:
+                    return _refusal(exc)
+                # Replay uses the completed response only. Do not persist context, history or overrides.
+                payload = {"metered": True, "response_type": req.response_type}
+            else:
+                payload = req.model_dump(mode="json", by_alias=True, exclude={"accounting", "supplement"})
             if not self.store.insert_received(rid, req.operation, req.audience, req.input_hash, payload):
                 existing = self.store.get(rid)  # lost the PK race
                 if existing is None:
@@ -257,6 +267,8 @@ class RequestService:
         return completed
 
     def _recover_one(self, rec: RequestRecord) -> bool:
+        if rec.payload.get("metered"):
+            return False  # Unknown outcome: only BE reconciliation can resolve this hold.
         cap = self.deps.settings.recovery_max_attempts
         if rec.attempts > cap:
             # Never delete: a 404 would make BE refund although a provider call may have happened.
