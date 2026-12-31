@@ -33,6 +33,7 @@ class LlmUsage:
     input_tokens: int
     output_tokens: int
     model_version: str
+    metering: dict | None = None
 
 
 class ProviderError(RuntimeError):

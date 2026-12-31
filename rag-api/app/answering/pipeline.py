@@ -15,6 +15,7 @@ from app.core.config import Settings
 from app.index.base import KnowledgeIndex
 from app.llm.base import LlmUsage, Provider, answer_reasoning, reasoning_effort
 from app.sources.resolver import PreparedSources
+from app.v2.errors import refuse
 from app.v2.schemas import AdapterRequest, AdapterResponse
 
 _REQUIRED = ("status", "answer", "citations", "assumptions", "limitations")
@@ -33,6 +34,8 @@ class PipelineDeps:
 
 
 def _terminal(req, status, recommendation, limits_text, llm: LlmUsage | None, assumptions=None) -> AdapterResponse:
+    if req.accounting and llm is None:
+        raise refuse("AI_CONTEXT_UNAVAILABLE", "No safe grounded generation available")
     return AdapterResponse(
         request_id=req.request_id, response_type=req.response_type, status=status,
         recommendation=recommendation, scenario_draft=None, bim_anchors=[], citations=[], rule_results=[],
@@ -83,6 +86,14 @@ def ground(
 
     def payload_for(selected):
         return build_payload(req.input.text, selected, extra, titles)
+
+    if req.accounting:
+        from app.answering.metered import generate
+
+        raw, llm, chunks = generate(req, deps.provider, deps.settings, system, schema, chunks, payload_for)
+        if deps.on_usage is not None:
+            deps.on_usage(llm)
+        return Grounded(raw, llm, chunks, limitations, prepared.pins)
 
     def estimate(selected):
         return estimate_tokens(system + json.dumps(payload_for(selected), ensure_ascii=False))
@@ -143,7 +154,8 @@ def vet_text(req: AdapterRequest, text: object, p: Parsed) -> tuple[str, Adapter
 def _general_or(req: AdapterRequest, deps: PipelineDeps, terminal: AdapterResponse, used: LlmUsage | None) -> AdapterResponse:
     """Replaces a no-fitting-source InsufficientEvidence with a general answer when GENERAL_ANSWERS is on."""
     if (
-        not deps.settings.general_answers
+        req.accounting is not None
+        or not deps.settings.general_answers
         or terminal.status != "InsufficientEvidence"
         or terminal.recommendation != NO_SOURCE
         or any(l.startswith("Hạn mức") for l in terminal.limitations)
@@ -165,7 +177,7 @@ def _general_or(req: AdapterRequest, deps: PipelineDeps, terminal: AdapterRespon
 
 def run_pipeline(req: AdapterRequest, prepared: PreparedSources, deps: PipelineDeps) -> AdapterResponse:
     # Raises AI_QUOTA_UNIT_UNSUPPORTED before any provider call.
-    budget = context_budget(req.limits, deps.settings.max_output_tokens)
+    budget = req.limits.max_units if req.accounting else context_budget(req.limits, deps.settings.max_output_tokens)
     if req.operation == "ScenarioDraft":
         from app.answering.scenario import run_scenario_draft
 

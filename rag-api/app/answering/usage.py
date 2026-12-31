@@ -40,5 +40,5 @@ def to_usage(llm: LlmUsage | None, limits: Limits) -> Usage:
     units = llm.input_tokens + llm.output_tokens if limits.quota_unit == "tokens" else 1
     return Usage(
         provider_units=units, input_tokens=llm.input_tokens, output_tokens=llm.output_tokens,
-        model_version=llm.model_version,
+        model_version=llm.model_version, **(llm.metering or {}),
     )
