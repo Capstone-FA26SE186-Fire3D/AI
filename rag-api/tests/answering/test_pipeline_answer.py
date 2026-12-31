@@ -181,3 +181,24 @@ def test_citation_version_from_pin_when_index_is_older():
     resp = run_pipeline(req, prepared, PipelineDeps(provider, index, settings))
     assert resp.status == "Answered"
     assert resp.citations[0].document_version == "v2"
+
+
+def test_conversation_style_preserves_role_instructions_and_draft_format():
+    from app.answering.prompts import system_prompt
+
+    organization = system_prompt("organization", "Answer", None)
+    trainee = system_prompt("trainee", "TraineeAnswer", "Result")
+    for prompt in (organization, trainee):
+        for rule in ("nguyên nhân trước", "Chỉ đánh số", "ý mới", "một điều còn thiếu"):
+            assert rule in prompt
+        assert "chunk_id" in prompt
+    assert "không chấm lại" in trainee and "không chấm lại" not in organization
+    assert "Chỉ đánh số" not in system_prompt("organization", "ScenarioDraft", None)
+
+
+def test_no_evidence_is_clear_without_calling_another_model():
+    response, provider = _run(_req(), lambda _: {"status": "insufficient", "answer": "",
+                                                 "citations": [], "assumptions": [], "limitations": []})
+    assert response.status == "InsufficientEvidence" and not response.citations
+    assert "chưa đủ" in response.recommendation and "đã duyệt" in response.recommendation
+    assert len(provider.calls) == 1

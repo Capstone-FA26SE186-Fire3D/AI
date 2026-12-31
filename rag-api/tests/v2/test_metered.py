@@ -558,3 +558,26 @@ def test_user_message_counted_once(gateway, monkeypatch, kind):
     assert ("previous_pair" in json.loads(final)) == (kind == "history")
     if kind == "trim":
         assert len(json.loads(final)["chunks"]) == 1
+
+
+def test_follow_up_without_retrieved_evidence_requests_detail_before_dispatch(gateway, monkeypatch):
+    monkeypatch.setattr("app.answering.pipeline.retrieve", lambda *a: [])
+    response = gateway.post(request(text="Làm rõ bước 2 giúp tôi", supplement=supplement()))
+    assert response.status_code == 422 and response.json()["code"] == "AI_HISTORY_RESTATE"
+    assert not gateway.calls and gateway.store.get("req-1") is None
+
+
+def test_follow_up_without_a_valid_source_keeps_the_receipt_and_asks_for_detail(gateway):
+    def cite_history(result):
+        message = result["choices"][0]["message"]
+        raw = json.loads(message["content"])
+        raw["citations"] = [{"chunk_id": "previous_pair", "relevance": 0.9}]
+        message["content"] = json.dumps(raw)
+
+    gateway.change = cite_history
+    response = gateway.post(request(text="Làm rõ bước 2 giúp tôi", supplement=supplement())).json()
+    assert response["status"] == "InsufficientEvidence" and not response["citations"]
+    assert "Bạn gửi" in response["recommendation"]
+    assert response["usage"]["history_pairs"] == 1
+    assert len(response["usage"]["calls"]) == len(gateway.calls) == 1
+    assert gateway.client.get("/v2/requests/req-1").json() == response
