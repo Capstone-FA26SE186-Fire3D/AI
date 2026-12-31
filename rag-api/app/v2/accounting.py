@@ -1,4 +1,5 @@
 """Opt-in BE accounting and organization supplement v1. Reject unknown nested fields."""
+import re
 from decimal import Decimal
 from typing import Annotated, Literal
 
@@ -62,10 +63,17 @@ class BuildingFacts(Contract):
 
     @model_validator(mode="after")
     def check_changes(self):
-        if self.selected_changes is not None and (
-            self.plan is None or not self.draft_etag or not self.selected_changes.model_dump(exclude_none=True)
-        ):
-            raise ValueError("Changes require a saved draft and at least one selected value")
+        if self.selected_changes is None:
+            return self
+        values = self.selected_changes.model_dump(by_alias=True, exclude_unset=True)
+        if self.plan is None or not self.draft_etag or not values or None in values.values():
+            raise ValueError("Changes require a saved draft and explicit values")
+        for field, value in values.items():
+            if isinstance(value, str):
+                limit = 100 if field == "assumption.time" else 500
+                if (not value.strip() or len(value.encode("utf-16-le")) > 2 * limit
+                        or re.search(r"[\x00-\x1f\x7f-\x9f]|<(?=\s*[a-zA-Z/!?])", value)):
+                    raise ValueError("Selected text must be plain, non-empty and within the field limit")
         return self
 
 

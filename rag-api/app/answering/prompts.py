@@ -107,6 +107,8 @@ _PRIORITY = ("IfcDoor", "IfcStair", "IfcStairFlight", "IfcRamp", "IfcSpace")
 _DRAFT_RULES = (
     "Nhiệm vụ: soạn bản nháp kịch bản huấn luyện (state) bám theo mô hình toà nhà trong trường bim. "
     "Chỉ dùng floorId, anchorId (ifcGlobalId) và capabilityId có trong bim; không bịa. "
+    "Nếu có selected_changes, ưu tiên các giá trị đã chọn hơn bản cũ, kể cả số 0. "
+    "Viết mô tả, mục tiêu và hướng dẫn nhất quán với lựa chọn. "
     "Mỗi đối tượng gắn anchorId phải đặt đúng floorId của anchor đó. Kind Hazard, Npc, Equipment cần capabilityId; "
     "BlockedElement cần anchorId. Trường parameters là chuỗi JSON. "
     "bim_anchor_ids liệt kê các ifcGlobalId (anchor hoặc tầng) bạn dựa vào. "
