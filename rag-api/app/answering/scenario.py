@@ -247,6 +247,40 @@ def rule_results_from_flags(bim: BimPin) -> list[RuleResult]:
     return results
 
 
+_SELECTED_FIELDS = {
+    "audience": "đối tượng luyện tập", "workingHours": "khung giờ",
+    "assumption.time": "thời gian", "assumption.location": "vị trí",
+    "assumption.cause": "nguyên nhân", "assumption.peoplePresent": "số người",
+}
+
+
+def apply_selected(raw: dict, selected: dict) -> tuple[dict, list[str]]:
+    """Only typed PC06 fields may override a draft. Never mutate the model response."""
+    out = dict(raw) if isinstance(raw, dict) else {}
+    assumption = out.get("assumption")
+    if any(key.startswith("assumption.") for key in selected):
+        out["assumption"] = dict(assumption) if isinstance(assumption, dict) else {}
+    changed = []
+    for key in _SELECTED_FIELDS:
+        if key not in selected:
+            continue
+        value = selected[key]
+        parent, dot, child = key.partition(".")
+        target, field = (out["assumption"], child) if dot else (out, parent)
+        if type(target.get(field)) is not type(value) or target[field] != value:
+            changed.append(key)
+        target[field] = value
+    return out, changed
+
+
+def _selection_note(changes: list[str], selected: dict) -> str:
+    names = [
+        f"số người là {selected[key]}" if key == "assumption.peoplePresent" else _SELECTED_FIELDS[key]
+        for key in changes
+    ]
+    return "Đã giữ " + ", ".join(names) + " theo lựa chọn của bạn. Hãy kiểm tra lại bố trí trước khi lưu."
+
+
 def run_scenario_draft(
     req: AdapterRequest, prepared: PreparedSources, deps: PipelineDeps, budget: int | None
 ) -> AdapterResponse:
@@ -278,7 +312,37 @@ def run_scenario_draft(
             p.limitations + ["Bản nháp không dựa trên anchor nào của BIM đã ghim."], g.llm, p.assumptions,
         ))
 
-    state, state_limits = build_state(p.raw["state"], bim)
+    facts = req.supplement.context if req.supplement else None
+    selected = (facts.selected_changes.model_dump(by_alias=True, exclude_none=True)
+                if facts and facts.selected_changes else {})
+    raw = p.raw["state"]
+    changes = []
+    if selected and bim.infrastructure is not None:
+        raw, changes = apply_selected(raw, selected)
+    state, state_limits = build_state(raw, bim)
+    if selected and bim.infrastructure is not None:
+        # build_state may discard an entire incomplete assumption or strip invalid text.
+        _, lost = apply_selected(state, selected)
+        if lost:
+            assumption = raw.get("assumption")
+            missing = [
+                label for key, label in _SELECTED_FIELDS.items()
+                if key.startswith("assumption.") and isinstance(assumption, dict)
+                and not str(assumption.get(key.split(".")[1], "")).strip()
+            ]
+            reason = "Bản nháp chưa giữ được " + ", ".join(_SELECTED_FIELDS[k] for k in lost) + "."
+            if missing:
+                reason += " Hãy bổ sung " + ", ".join(missing) + "."
+            return done(_terminal(req, "InsufficientEvidence", reason, [reason], g.llm))
+    if changes or (selected and bim.infrastructure is None):
+        # Do not return prose written for conflicting values, even in the learner instructions.
+        notes = (_selection_note(changes, selected) if changes else
+                 "Chưa áp dụng lựa chọn vì bản nháp chưa gắn với hạ tầng PCCC đã khóa.")
+        state_limits.insert(0, notes)
+        p.assumptions = []
+        p.limitations = []
+        state.pop("learnerInstructions", None)
+        state.pop("learningObjectives", None)
     return done(AdapterResponse(
         request_id=req.request_id, response_type=req.response_type, status="NeedsUserEdit",
         recommendation=notes, scenario_draft=ScenarioDraftOut(state=state, notes=notes), bim_anchors=anchors,

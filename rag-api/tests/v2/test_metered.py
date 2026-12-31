@@ -389,3 +389,77 @@ def test_pg_timeout_before_dispatch_can_retry(pg_dsn, gateway, monkeypatch):
     assert gateway.post(req).status_code == 200
     assert store.get("pg-early").attempts == 1 and len(gateway.calls) == 1
     store.delete("pg-early")
+
+
+def _locked_draft(changes):
+    extra = supplement()
+    del extra["history"], extra["max_history_tokens"]
+    extra["context"].update(draft_etag='"9"', plan={"assumption.peoplePresent": 50}, selected_changes=changes)
+    return request(operation="ScenarioDraft", response_type="ScenarioDraft", supplement=extra, bim={
+        "revisionId": "rev", "geometry": {"artifactId": "a", "schemaVersion": "1", "sha256Hash": "1" * 64},
+        "floors": [{"id": "L1", "name": "Tầng 1"}],
+        "anchors": [{"ifcGlobalId": "door", "nodeId": "d", "floorId": "L1", "semanticType": "IfcDoor"}],
+        "infrastructure": {"id": "infra", "version": 2},
+    })
+
+
+def _draft_reply(result, *, partial=False):
+    message = result["choices"][0]["message"]
+    raw = json.loads(message["content"])
+    assumption = {"time": "08:00", "location": "A", "cause": "B", "peoplePresent": 50}
+    if partial:
+        del assumption["cause"]
+    raw.update(notes="Có 50 người", bim_anchor_ids=["door"], assumptions=["Có 50 người"],
+               limitations=["Có 50 người"], state={
+                   "name": "Tình huống", "audience": "Evacuee", "workingHours": "InHours",
+                   "assumption": assumption, "learnerInstructions": "Có 50 người",
+                   "learningObjectives": ["Có 50 người"], "objects": [],
+               })
+    message["content"] = json.dumps(raw)
+
+
+@pytest.mark.parametrize("people", [0, 1, 100000])
+def test_selected_state_after_generation_and_lookup(gateway, people):
+    gateway.change = _draft_reply
+    changes = {"assumption.peoplePresent": people, "assumption.time": "09:00", "assumption.location": "Sảnh",
+               "assumption.cause": "Sự cố", "workingHours": "OffHours", "audience": "FirstResponse"}
+    req = _locked_draft(changes)
+    body = gateway.post(req, "/v2/organization/scenario-draft").json()
+    assert body["status"] == "NeedsUserEdit"
+    state = body["scenario_draft"]["state"]
+    assert state["assumption"] == {"time": "09:00", "location": "Sảnh", "cause": "Sự cố", "peoplePresent": people}
+    assert state["audience"] == "FirstResponse" and state["workingHours"] == "OffHours"
+    assert state["geometry"]["artifactId"] == "a"
+    assert body["limitations"] and "50 người" not in str(body)
+    assert body["recommendation"] == body["scenario_draft"]["notes"]
+    assert gateway.client.get("/v2/requests/req-1").json() == body
+    assert len(gateway.calls) == len(body["usage"]["calls"]) == 1
+
+
+def test_partial_assumption_cannot_silently_drop_selection(gateway):
+    gateway.change = lambda result: _draft_reply(result, partial=True)
+    req = _locked_draft({"assumption.peoplePresent": 0})
+    body = gateway.post(req, "/v2/organization/scenario-draft").json()
+    assert body["status"] == "InsufficientEvidence" and body["scenario_draft"] is None
+    assert "nguyên nhân" in str(body["limitations"])
+    assert len(gateway.calls) == len(body["usage"]["calls"]) == 1
+
+
+def test_no_locked_infrastructure_warns_without_injecting_fields(gateway):
+    gateway.change = _draft_reply
+    req = _locked_draft({"assumption.peoplePresent": 0})
+    del req["bim"]["infrastructure"]
+    body = gateway.post(req, "/v2/organization/scenario-draft").json()
+    assert "assumption" not in body["scenario_draft"]["state"]
+    assert "hạ tầng" in body["limitations"][0]
+
+
+@pytest.mark.parametrize("changes", [
+    {"assumption.peoplePresent": -1}, {"assumption.peoplePresent": 100001},
+    {"assumption.peoplePresent": False}, {"assumption.peoplePresent": None, "audience": "Evacuee"},
+    {"assumption.cause": "  "}, {"assumption.time": "a\nb"}, {"assumption.location": "<b>abc</b>"},
+    {"assumption.location": "a" * 501}, {"assumption.time": "a" * 101}, {"geometry": "other"},
+])
+def test_invalid_selected_changes_never_generate(gateway, changes):
+    assert gateway.post(_locked_draft(changes), "/v2/organization/scenario-draft").status_code == 422
+    assert not gateway.calls
