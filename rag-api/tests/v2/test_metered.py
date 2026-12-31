@@ -463,3 +463,68 @@ def test_no_locked_infrastructure_warns_without_injecting_fields(gateway):
 def test_invalid_selected_changes_never_generate(gateway, changes):
     assert gateway.post(_locked_draft(changes), "/v2/organization/scenario-draft").status_code == 422
     assert not gateway.calls
+
+
+@pytest.mark.parametrize("question,dependent", [
+    ("Giải thích kỹ hơn bước 2 giúp tôi", True),
+    ("Làm rõ bước 2 giúp tôi", True),
+    ("Hãy giải thích phần này cho tôi", True),
+    ("Giai thich them y thu hai o tren", True),
+    ("CO2 là gì?", False),
+    ("Bình chữa cháy dùng như thế nào?", False),
+])
+def test_history_near_limit(gateway, question, dependent):
+    from app.answering.metered import _part
+    from app.v2.accounting import History
+
+    extra = supplement()
+    size = len(_part("previous_pair", History(**extra["history"])))
+    for length in (499, 500, 501):
+        extra["history"]["answer"] += "a" * (length - size)
+        size = length
+        before = len(gateway.calls)
+        res = gateway.post(request(rid=str(length), text=question, supplement=extra))
+        if dependent and length > 500:
+            assert res.status_code == 422 and res.json()["code"] == "AI_HISTORY_RESTATE"
+            assert len(gateway.calls) == before
+            assert gateway.store.get(str(length)) is None
+        else:
+            assert res.status_code == 200
+            usage = res.json()["usage"]
+            assert usage["history_tokens"] == (length if length <= 500 else 0)
+            assert usage["history_pairs"] == int(length <= 500)
+            assert len(gateway.calls) == before + 1
+            payload = json.loads(gateway.calls[-1]["messages"][1]["content"])
+            assert payload["question"] == question
+            assert ("previous_pair" in payload) == (length <= 500)
+
+
+@pytest.mark.parametrize("question,expected", [
+    ("Nói lại ý vừa nêu", True), ("PHAN NAY?", True), ("Tiếp đi", True),
+    ("Đoạn trên", True), ("Giai thich them y thu hai o tren", True),
+    ("Làm rõ bước 2", True), ("CO2 là gì?", False), ("Có mấy tầng?", False),
+    ("Tầng 2 có mấy phòng?", False), ("Giải thích bình CO2", False),
+    ("Bước 2 trong quy trình ABC theo tài liệu X là gì?", False),
+    ("Bước 2 trong quy trình trên là gì?", True),
+    ("Thứ hai có lớp không?", False), ("What is step 2?", True),
+    ("Giải thích thêm", True), ("Cho ví dụ về học phí", False),
+    ("What is first aid?", False), ("How many floors does this building have?", False),
+    ("Tóm gọn lại", True), ("Hướng dẫn 3 bước sơ tán", False),
+])
+def test_reference(question, expected):
+    from app.answering.metered import needs_history
+    assert needs_history(question) is expected
+
+
+def test_history_cap_or_remaining_space_cannot_truncate_pair(gateway):
+    extra = supplement()
+    req = request(text="Bạn giải thích kỹ hơn bước 2 nhé", supplement=extra)
+    usage = gateway.post(req).json()["usage"]
+    req["limits"]["max_units"] = usage["input_tokens"] + 699
+    req["request_id"] = "total"
+    assert gateway.post(req).json()["code"] == "AI_HISTORY_RESTATE"
+    req["limits"]["max_units"] = 20000
+    extra["max_history_tokens"] = usage["history_tokens"] - 1
+    req["request_id"] = "small"
+    assert gateway.post(req).json()["code"] == "AI_HISTORY_RESTATE"
+    assert len(gateway.calls) == 1
