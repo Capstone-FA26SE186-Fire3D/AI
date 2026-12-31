@@ -298,3 +298,94 @@ def test_purged_worker_cannot_take_or_delete_replacement(gateway, monkeypatch, f
     assert replacement is not None and replacement.status == "Received"
     assert replacement.payload["claim_id"] == "new-worker"
     assert not gateway.calls
+
+
+@pytest.mark.parametrize("stage", ["retrieve", "prepare", "encode"])
+def test_timeout_before_dispatch(gateway, monkeypatch, stage):
+    def fail(*args, **kwargs):
+        raise TimeoutError("private detail")
+
+    with monkeypatch.context() as patch:
+        if stage == "retrieve":
+            patch.setattr("app.answering.pipeline.retrieve", fail)
+        elif stage == "prepare":
+            patch.setattr(gateway.service.resolver, "prepare", fail)
+        else:
+            patch.setattr("app.answering.metered._messages", fail)
+        res = gateway.post(request())
+    if stage == "encode":
+        assert res.status_code == 503
+    else:
+        assert res.status_code == 422 and res.json()["code"] == "AI_SOURCE_UNAVAILABLE"
+    assert "usage" not in res.json() and not gateway.calls
+    assert gateway.client.get("/v2/requests/req-1").json()["code"] == "AI_REQUEST_NOT_FOUND"
+    assert gateway.post(request()).status_code == 200
+    assert len(gateway.calls) == 1
+
+
+def test_claim_after_retrieval_and_before_network(gateway, monkeypatch):
+    from app.answering import pipeline
+
+    seen = []
+    original = pipeline.retrieve
+
+    def observe(*args):
+        seen.append(gateway.store.get("req-1").status)
+        return original(*args)
+
+    def sent(reply):
+        seen.append(gateway.store.get("req-1").status)
+
+    monkeypatch.setattr(pipeline, "retrieve", observe)
+    gateway.change = sent
+    assert gateway.post(request()).status_code == 200
+    assert seen == ["Received", "Processing"]
+
+
+def test_ambiguous_commit_does_not_delete_processing(gateway, monkeypatch):
+    mark = gateway.store.mark_processing
+
+    def lost_ack(*args):
+        assert mark(*args)
+        raise TimeoutError("lost database response")
+
+    monkeypatch.setattr(gateway.store, "mark_processing", lost_ack)
+    assert gateway.post(request()).status_code == 500
+    assert gateway.store.get("req-1").status == "Processing"
+    assert gateway.post(request()).status_code == 409
+    assert not gateway.calls
+
+
+def test_source_failure_does_not_release_replaced_claim(gateway, monkeypatch):
+    def replace(*args):
+        store = gateway.store
+        row = store.get("req-1")
+        store.purge_stale_received(datetime.now(timezone.utc) + timedelta(days=1))
+        assert store.insert_received(row.request_id, row.operation, row.audience, row.input_hash,
+                                     dict(row.payload, claim_id="other"))
+        raise TimeoutError("source unavailable")
+
+    monkeypatch.setattr("app.answering.pipeline.retrieve", replace)
+    assert gateway.post(request()).json()["code"] == "AI_OUTCOME_UNKNOWN"
+    assert gateway.store.get("req-1").payload["claim_id"] == "other"
+    assert not gateway.calls
+
+
+@pytest.mark.pgvector
+def test_pg_timeout_before_dispatch_can_retry(pg_dsn, gateway, monkeypatch):
+    from app.requests.store import make_store
+
+    store = gateway.service.store = make_store(pg_dsn)
+    req = request(rid="pg-early")
+    with monkeypatch.context() as patch:
+        def timeout(*args):
+            raise TimeoutError()
+        patch.setattr("app.answering.pipeline.retrieve", timeout)
+        assert gateway.post(req).status_code == 422
+    for days in (1, 10):
+        gateway.service.recover_once(datetime.now(timezone.utc) + timedelta(days=days))
+        assert store.get("pg-early") is None
+    assert not gateway.calls
+    assert gateway.post(req).status_code == 200
+    assert store.get("pg-early").attempts == 1 and len(gateway.calls) == 1
+    store.delete("pg-early")

@@ -6,6 +6,8 @@ import logging
 from dataclasses import dataclass, field
 from typing import Callable
 
+from psycopg import OperationalError as PgUnavailable
+
 from app.answering.prompts import ANSWER_SCHEMA, build_payload, system_prompt
 from app.answering.retrieval import retrieve
 from app.answering.safety import check_output, check_request
@@ -31,6 +33,7 @@ class PipelineDeps:
     settings: Settings
     # Called right after a successful provider.generate (the request service persists it).
     on_usage: Callable[[LlmUsage], None] | None = None
+    before_dispatch: Callable[[], None] | None = None
 
 
 def _terminal(req, status, recommendation, limits_text, llm: LlmUsage | None, assumptions=None) -> AdapterResponse:
@@ -72,7 +75,12 @@ def ground(
     if blocked:
         return _terminal(req, "RejectedBySafetyGate", blocked, limitations, None)
 
-    chunks = retrieve(req.input.text, prepared, deps.index, deps.provider)
+    try:
+        chunks = retrieve(req.input.text, prepared, deps.index, deps.provider)
+    except (TimeoutError, PgUnavailable):
+        if req.accounting:
+            raise refuse("AI_SOURCE_UNAVAILABLE", "Could not retrieve the selected sources") from None
+        raise
     if not chunks:
         return _terminal(req, "InsufficientEvidence", NO_SOURCE, limitations, None)
     if budget is None:
@@ -90,7 +98,9 @@ def ground(
     if req.accounting:
         from app.answering.metered import generate
 
-        raw, llm, chunks = generate(req, deps.provider, deps.settings, system, schema, chunks, payload_for)
+        raw, llm, chunks = generate(
+            req, deps.provider, deps.settings, system, schema, chunks, payload_for, deps.before_dispatch,
+        )
         if deps.on_usage is not None:
             deps.on_usage(llm)
         return Grounded(raw, llm, chunks, limitations, prepared.pins)

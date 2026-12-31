@@ -108,7 +108,7 @@ def _messages(req, system, schema, chunks, payload_for, tokenizer, settings):
     return messages, chunks, ctx, hist, max_out, base + count(messages[1]["content"])
 
 
-def generate(req, provider, settings, system, schema, chunks, payload_for):
+def generate(req, provider, settings, system, schema, chunks, payload_for, before_dispatch):
     tok = check_gateway(req, provider, settings)
     messages, chunks, ctx, hist, max_out, expected = _messages(
         req, system, schema, chunks, payload_for, tok, settings,
@@ -118,10 +118,14 @@ def generate(req, provider, settings, system, schema, chunks, payload_for):
     if effort is None:
         effort = chat.reasoning_effort
     # Once dispatched, any failure is an unknown outcome. No SDK, schema, general-answer or recovery retries.
-    response = chat.metered_client.chat.completions.with_raw_response.create(
-        model=chat.chat_model, messages=messages, max_tokens=max_out,
-        **({"reasoning_effort": effort} if effort else {}),
-    ).http_response.json()
+    send = chat.metered_client.chat.completions.with_raw_response.create
+    args = dict(model=chat.chat_model, messages=messages, max_tokens=max_out)
+    if effort:
+        args["reasoning_effort"] = effort
+    if before_dispatch is None:
+        raise RuntimeError("Metered generation requires a durable dispatch claim")
+    before_dispatch()
+    response = send(**args).http_response.json()
     # Validate the wire values directly. SDK coercion/defaults must not invent evidence.
     usage = response["usage"]
     call = Call(

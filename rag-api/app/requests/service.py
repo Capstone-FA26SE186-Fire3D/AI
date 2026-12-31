@@ -10,12 +10,15 @@ from uuid import uuid4
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
+import httpx
+from psycopg import OperationalError as PgUnavailable
+
 from app.answering.pipeline import PipelineDeps, run_pipeline
 from app.answering.usage import context_budget, to_usage
 from app.llm.base import LlmUsage, RateLimited, embed_query
 from app.requests.store import USAGE_SUM_FIELDS, RequestRecord, RequestStore
 from app.sources.resolver import SourceResolver
-from app.v2.errors import AdapterRefusal
+from app.v2.errors import AdapterRefusal, refuse
 from app.v2.schemas import ROUTES, AdapterRequest, AdapterResponse
 
 log = logging.getLogger(__name__)
@@ -159,62 +162,70 @@ class RequestService:
             log.exception("request store unavailable", extra={"request_id": rid})
             return _unavailable()
 
-        # Row is ours and Received: no provider side-effect yet, so failures delete it.
+        # Metered work stays Received during retrieval and tokenization. A successful
+        # compare-and-set is the last step before POST, never held open during I/O.
+        phase = "preparing"
+        settled = False
+
+        def before_dispatch() -> None:
+            nonlocal phase
+            if phase != "preparing":
+                raise RuntimeError("Dispatch already attempted")
+            phase = "claiming"
+            if not self.store.mark_processing(rid, claim_id):
+                phase = "lost"
+                raise RuntimeError("Request ownership changed")
+            phase = "dispatched"
+
+        def abort_preparation(exc: Exception) -> tuple[int, dict]:
+            try:
+                removed = self.store.delete_received(rid, claim_id)
+            except Exception:
+                return _outcome_unknown()
+            if not removed:
+                return _outcome_unknown() if isinstance(exc, AdapterRefusal) else _unavailable()
+            if isinstance(exc, AdapterRefusal):
+                return _refusal(exc)
+            log.warning("Request preparation failed", extra={"request_id": rid})
+            return _unavailable()
+
         try:
             if req.accounting:
                 from app.answering.metered import check_gateway
 
                 check_gateway(req, self.deps.provider, self.deps.settings)
-            prepared = self.resolver.prepare(req.sources)
-            if prepared.knowledge_ids or prepared.inline_chunks:
-                # Before mark_processing: a quota error here deletes the row and returns a retryable 503
-                # instead of an unknown outcome after Processing.
-                prepared.query_embedding = embed_query(self.resolver.provider, req.input.text)
-            if not self.store.mark_processing(rid, claim_id):
-                # Purged/changed underneath us; nothing was sent to a provider.
-                log.warning("mark_processing lost the row", extra={"request_id": rid})
+            try:
+                prepared = self.resolver.prepare(req.sources)
+                if prepared.knowledge_ids or prepared.inline_chunks:
+                    prepared.query_embedding = embed_query(self.resolver.provider, req.input.text)
+            except (TimeoutError, httpx.TimeoutException, PgUnavailable):
+                if req.accounting:
+                    raise refuse("AI_SOURCE_UNAVAILABLE", "Could not prepare the selected sources") from None
+                raise
+            if not req.accounting:
+                before_dispatch()
+            deps = self._deps_for(req)
+
+            def track(llm: LlmUsage) -> None:
+                nonlocal settled
+                settled = True
+                if deps.on_usage is not None:
+                    deps.on_usage(llm)
+
+            response = run_pipeline(req, prepared, dataclasses.replace(
+                deps, on_usage=track, before_dispatch=before_dispatch if req.accounting else None,
+            ))
+        except Exception as exc:
+            if phase == "lost":
                 return _unavailable()
-        except AdapterRefusal as exc:
-            if not self._safe_delete(rid, claim_id) and req.accounting:
-                return _outcome_unknown()
-            return _refusal(exc)
-        except Exception:
-            log.error("pre-processing failure", extra={"request_id": rid}, exc_info=not req.accounting)
-            self._safe_delete(rid, claim_id)
-            return _unavailable()
-
-        # Processing is committed: from here a provider call may have happened.
-        deps = self._deps_for(req)
-        settled: list[LlmUsage] = []
-        record_usage = deps.on_usage
-
-        def track(llm: LlmUsage) -> None:
-            settled.append(llm)
-            if record_usage is not None:
-                record_usage(llm)
-
-        deps = dataclasses.replace(deps, on_usage=track)
-        try:
-            response = run_pipeline(req, prepared, deps)
-        except RateLimited:
-            if settled or req.accounting:
-                log.error("rate limited with uncertain usage", extra={"request_id": rid})
-                return _outcome_unknown()
-            # A 429 is a refusal before any generation: nothing was billed or produced, so the request is as if never
-            # processed. Delete the row and return a retryable 503 (the BE retries) instead of an unknown outcome that
-            # parks it for manual reconciliation.
-            log.warning("provider rate limited before any billed call", extra={"request_id": rid})
-            self._safe_delete(rid, claim_id)
-            return _unavailable()
-        except AdapterRefusal as exc:
-            if settled:
-                return _outcome_unknown()
-            # Only pre-generation refusals can release the held quota.
-            if not self._safe_delete(rid, claim_id) and req.accounting:
-                return _outcome_unknown()
-            return _refusal(exc)
-        except Exception:
-            log.error("pipeline failure after processing", extra={"request_id": rid}, exc_info=not req.accounting)
+            if phase == "preparing":
+                return abort_preparation(exc)
+            # No definitive refusal on an uncertain commit or a dispatched metered call.
+            if phase == "dispatched" and not req.accounting and not settled:
+                if isinstance(exc, (AdapterRefusal, RateLimited)):
+                    self._safe_delete(rid, claim_id)
+                    return _refusal(exc) if isinstance(exc, AdapterRefusal) else _unavailable()
+            log.error("Unknown dispatch outcome", extra={"request_id": rid}, exc_info=not req.accounting)
             return _outcome_unknown()
 
         try:
