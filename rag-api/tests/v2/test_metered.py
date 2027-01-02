@@ -657,6 +657,10 @@ def test_selected_count_overrides_conflicting_draft_prose(gateway, model_count):
     ("Tôi muốn tiếp tục học bài số 2", False),
     ("Thế còn cái thứ 2 trong tài liệu ABC?", False),
     ("Giải thích ý ở trên", True), ("Giải thích kỹ hơn đi", True),
+    ("Vậy thì sao?", True), ("Nói lại đi", True), ("Còn bước tiếp theo thì sao?", True),
+    ("Giải thích thêm về nó", True), ("Cho tôi ví dụ khác", True), ("Noi lai di", True),
+    ("Cho tôi ví dụ khác về bình CO2", False), ("Bước tiếp theo sau khi tải BIM là gì?", False),
+    ("Giải thích thêm về nội quy", False),
 ])
 def test_history_phrases_with_oversized_pair(gateway, text, dependent):
     extra = supplement()
@@ -703,3 +707,87 @@ def test_selected_count_alone_overrules_a_stale_instruction(gateway):
     assert "Số người: 20" not in str(body)
     assert body["scenario_draft"]["state"]["assumption"]["peoplePresent"] == 50
     assert len(gateway.calls) == 1
+
+
+def _draft_with_edits(edit):
+    def reply(result):
+        _draft_reply(result)
+        message = result["choices"][0]["message"]
+        raw = json.loads(message["content"])
+        edit(raw, raw["state"])
+        message["content"] = json.dumps(raw)
+
+    return reply
+
+
+@pytest.mark.parametrize("field,old,new,model_value", [
+    ("location", "Sảnh A", "Sảnh B", "Sảnh A"),
+    ("time", "08:00", "09:00", "09:00"),
+    ("cause", "Chập điện", "Rò khí", "Chập điện"),
+    ("peoplePresent", "50 học sinh", 0, 0),
+])
+def test_draft_removes_stale_prose_even_when_model_applied_change(gateway, field, old, new, model_value):
+    def stale(raw, state):
+        state["assumption"][field] = model_value
+        state["name"] = f"Diễn tập cháy tại {old}"
+        raw["notes"] = state["learnerInstructions"] = f"Tình huống có {old}."
+        raw["assumptions"] = raw["limitations"] = state["learningObjectives"] = []
+
+    gateway.change = _draft_with_edits(stale)
+    key = f"assumption.{field}"
+    req = _locked_draft({key: new})
+    req["supplement"]["context"]["plan"][key] = 50 if field == "peoplePresent" else old
+    body = gateway.post(req, "/v2/organization/scenario-draft").json()
+    assert body["scenario_draft"]["state"]["assumption"][field] == new
+    assert old not in str(body)
+    assert body["limitations"]
+    assert gateway.client.get("/v2/requests/req-1").json() == body
+    assert len(gateway.calls) == 1
+
+
+@pytest.mark.parametrize("instructions", [
+    "Chia 50 người thành 5 nhóm, mỗi nhóm 10 người.",
+    "Chia thành 5 nhóm, mỗi nhóm có 10 học sinh.",
+    "Chia 50 người thành các nhóm 10 người.",
+    "Chia 50 người theo tỷ lệ 10 người/nhóm.",
+])
+def test_group_size_does_not_overwrite_total(gateway, instructions):
+    def groups(_, state):
+        state["learnerInstructions"] = instructions
+        state["learningObjectives"] = ["Tập hợp theo nhóm"]
+
+    gateway.change = _draft_with_edits(groups)
+    body = gateway.post(_locked_draft({"assumption.peoplePresent": 50}),
+                        "/v2/organization/scenario-draft").json()
+    state = body["scenario_draft"]["state"]
+    assert state["assumption"]["peoplePresent"] == 50
+    assert state["learnerInstructions"] == instructions
+    assert state["learningObjectives"] == ["Tập hợp theo nhóm"]
+    assert body["recommendation"] == "Có 50 người"
+
+
+@pytest.mark.parametrize("old,new", [("Sảnh A", "Sảnh A1"), ("Tầng 2", "Tầng 20")])
+def test_similar_location_does_not_discard_valid_text(gateway, old, new):
+    def updated(_, state):
+        state["assumption"]["location"] = new
+        state["name"] = f"Diễn tập tại {new}"
+
+    gateway.change = _draft_with_edits(updated)
+    req = _locked_draft({"assumption.location": new})
+    req["supplement"]["context"]["plan"]["assumption.location"] = old
+    body = gateway.post(req, "/v2/organization/scenario-draft").json()
+    assert body["scenario_draft"]["state"]["name"] == f"Diễn tập tại {new}"
+    assert body["recommendation"] == "Có 50 người"
+
+
+@pytest.mark.parametrize("text", ["Mỗi nhóm có 60 học sinh.", "Tổng số người: 30, mỗi nhóm 10 người."])
+def test_group_wording_does_not_hide_a_conflicting_count(gateway, text):
+    def conflict(_, state):
+        state["learnerInstructions"] = text
+
+    gateway.change = _draft_with_edits(conflict)
+    body = gateway.post(_locked_draft({"assumption.peoplePresent": 50}),
+                        "/v2/organization/scenario-draft").json()
+    assert body["scenario_draft"]["state"]["assumption"]["peoplePresent"] == 50
+    assert text not in str(body)
+    assert "50" in body["recommendation"]

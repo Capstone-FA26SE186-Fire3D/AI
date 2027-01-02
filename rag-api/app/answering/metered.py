@@ -28,6 +28,8 @@ _NUMBERED = re.compile(r"\b(?:buoc|phan|y|muc|cau|doan) \d+\b")
 _CONTINUE = re.compile(
     r"(?:(?:ban|hay|vui long) )?(?:giai thich(?: ky)? them|noi ro hon|vi du nua|tiep di|tom gon lai|"
     r"(?:noi|giai thich) (?:ky|ki) hon(?: nua)?|noi them|lam ro hon|tiep tuc|continue|explain more|explain it|"
+    r"vay(?: thi)? sao|noi lai|(?:con )?buoc tiep theo|giai thich(?: them)? ve no|"
+    r"(?:cho (?:toi|minh) )?vi du khac|"
     r"(?:(?:the )?con )?(?:cai|y|phan|buoc) thu (?:\d+|nhat|hai|ba|tu|nam|sau|bay|tam|chin|muoi))"
     r"(?: giup (?:toi|minh)| nhe| di| thi sao)?"
 )

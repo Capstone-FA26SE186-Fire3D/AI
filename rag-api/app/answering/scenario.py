@@ -277,24 +277,62 @@ def apply_selected(raw: dict, selected: dict) -> tuple[dict, list[str]]:
 
 _PEOPLE = re.compile(
     r"\b(?:(?:so nguoi|people present)\s*(?:la|is|:|=)?\s*(\d{1,6})|"
-    r"(\d{1,6})\s*(?:nguoi|hoc vien|cu dan|nhan vien|people|persons|occupants))\b"
+    r"(\d{1,6})\s*(?:nguoi|hoc vien|hoc sinh|sinh vien|cu dan|nhan vien|people|persons|occupants))\b"
 )
+_GROUP_BEFORE = re.compile(r"\b(?:nhom|to|doi|group|team)(?: (?:co|gom|la|of))?\s*[:=]?\s*$")
+_GROUP_AFTER = re.compile(r"\s*(?:/|moi |mot |per )\s*(?:nhom|to|doi|group|team)\b")
 
 
-def _remove_stale_counts(state: dict, expected: int, narrative: list[str]) -> bool:
-    """Do not rewrite numbers in generated text. A floor or duration may have the same number."""
+def _wrong_headcount(text: str, total: int) -> bool:
+    for match in _PEOPLE.finditer(text):
+        count = int(match[1] or match[2])
+        if count == total:
+            continue
+        # A group may be smaller than the total. It cannot exceed it, even for a zero-person draft.
+        if count < total and (
+            _GROUP_BEFORE.search(text, 0, match.start()) or _GROUP_AFTER.match(text, match.end())
+        ):
+            continue
+        return True
+    return False
+
+
+def _remove_stale_prose(state: dict, selected: dict, plan: dict, model: dict, narrative: list[str]) -> list[str]:
+    """Drop conflicting titles and labels. Report fields that require the caller to replace the narrative."""
+    previous = model.get("assumption") if isinstance(model, dict) else None
+    patterns: list[tuple[str, re.Pattern]] = []
+    for field in _ASSUMPTION_LIMITS:
+        key = f"assumption.{field}"
+        if key not in selected:
+            continue
+        # Either the saved plan or the model may still be cited after a structured override.
+        old_values = [plan.get(key), previous.get(field) if isinstance(previous, dict) else None]
+        for value in old_values:
+            if not isinstance(value, str) or not value.strip():
+                continue
+            pattern = re.compile(r"(?<!\w)" + re.escape(normalize(value)) + r"(?!\w)")
+            if not pattern.search(normalize(selected[key])):
+                patterns.append((key, pattern))
+
+    stale = set()
+
     def conflict(text: str) -> bool:
-        return any(int(a or b) != expected for a, b in _PEOPLE.findall(normalize(text)))
+        text = normalize(text)
+        hits = {key for key, pattern in patterns if pattern.search(text)}
+        people = "assumption.peoplePresent"
+        if people in selected and _wrong_headcount(text, selected[people]):
+            hits.add(people)
+        stale.update(hits)
+        return bool(hits)
 
-    stale = any(conflict(text) for text in narrative)
+    for text in narrative:
+        conflict(text)
     if conflict(state.get("name", "")):
         del state["name"]
-        stale = True
     for obj in state.get("objects", []):
         if conflict(obj.get("label", "")):
             del obj["label"]
-            stale = True
-    return stale
+    return [key for key in _SELECTED_FIELDS if key in stale]
 
 
 def _selection_note(changes: list[str], selected: dict) -> str:
@@ -358,12 +396,11 @@ def run_scenario_draft(
             if missing:
                 reason += " Hãy bổ sung " + ", ".join(missing) + "."
             return done(_terminal(req, "InsufficientEvidence", reason, [reason], g.llm))
-        people = "assumption.peoplePresent"
-        if people in selected:
-            prose = [notes, *p.assumptions, *p.limitations, state.get("learnerInstructions", ""),
-                     *state.get("learningObjectives", [])]
-            if _remove_stale_counts(state, selected[people], prose) and people not in changes:
-                changes.append(people)
+        prose = [notes, *p.assumptions, *p.limitations, state.get("learnerInstructions", ""),
+                 *state.get("learningObjectives", [])]
+        plan = facts.plan.model_dump(by_alias=True, exclude_none=True)
+        stale = _remove_stale_prose(state, selected, plan, p.raw["state"], prose)
+        changes.extend(key for key in stale if key not in changes)
     if changes or (selected and bim.infrastructure is None):
         # Do not return prose written for conflicting values, even in the learner instructions.
         notes = (_selection_note(changes, selected) if changes else
