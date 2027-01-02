@@ -195,6 +195,15 @@ class RequestStore:
             )
         return result.rowcount == 1
 
+    def delete_received(self, request_id: str, claim_id: str) -> bool:
+        """A refusal is definitive only if this worker still owns an unsent request."""
+        t = self._t
+        with self._engine.begin() as conn:
+            return conn.execute(delete(t).where(
+                t.c.request_id == request_id, t.c.status == "Received",
+                t.c.payload["claim_id"].as_string() == claim_id,
+            )).rowcount == 1
+
     def delete(self, request_id: str, claim_id: str | None = None) -> bool:
         statement = delete(self._t).where(self._t.c.request_id == request_id)
         if claim_id is not None:

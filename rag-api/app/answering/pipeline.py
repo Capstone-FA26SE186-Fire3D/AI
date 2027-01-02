@@ -6,6 +6,8 @@ import logging
 from dataclasses import dataclass, field
 from typing import Callable
 
+from psycopg import OperationalError as PgUnavailable
+
 from app.answering.prompts import ANSWER_SCHEMA, build_payload, system_prompt
 from app.answering.retrieval import retrieve
 from app.answering.safety import check_output, check_request
@@ -19,7 +21,7 @@ from app.v2.errors import refuse
 from app.v2.schemas import AdapterRequest, AdapterResponse
 
 _REQUIRED = ("status", "answer", "citations", "assumptions", "limitations")
-NO_SOURCE = "Không có nguồn đã duyệt phù hợp để trả lời câu hỏi này."
+NO_SOURCE = "Tài liệu đã duyệt chưa đủ để mình xác nhận điều này."
 INVALID_OUTPUT = "Kết quả AI không hợp lệ."
 log = logging.getLogger(__name__)
 
@@ -31,6 +33,7 @@ class PipelineDeps:
     settings: Settings
     # Called right after a successful provider.generate (the request service persists it).
     on_usage: Callable[[LlmUsage], None] | None = None
+    before_dispatch: Callable[[], None] | None = None
 
 
 def _terminal(req, status, recommendation, limits_text, llm: LlmUsage | None, assumptions=None) -> AdapterResponse:
@@ -62,6 +65,14 @@ class Parsed:
     citations: list
 
 
+def _needs_detail(req: AdapterRequest) -> bool:
+    if not (req.accounting and req.operation == "Answer" and req.supplement and req.supplement.history):
+        return False
+    from app.answering.metered import needs_history
+
+    return needs_history(req.input.text)
+
+
 def ground(
     req: AdapterRequest, prepared: PreparedSources, deps: PipelineDeps, budget: int | None,
     schema: dict, extra: dict | None = None,
@@ -72,8 +83,15 @@ def ground(
     if blocked:
         return _terminal(req, "RejectedBySafetyGate", blocked, limitations, None)
 
-    chunks = retrieve(req.input.text, prepared, deps.index, deps.provider)
+    try:
+        chunks = retrieve(req.input.text, prepared, deps.index, deps.provider)
+    except (TimeoutError, PgUnavailable):
+        if req.accounting:
+            raise refuse("AI_SOURCE_UNAVAILABLE", "Could not retrieve the selected sources") from None
+        raise
     if not chunks:
+        if _needs_detail(req):
+            raise refuse("AI_HISTORY_RESTATE", "Bạn gửi tên tài liệu hoặc nội dung cần giải thích giúp mình nhé.")
         return _terminal(req, "InsufficientEvidence", NO_SOURCE, limitations, None)
     if budget is None:
         return _terminal(req, "InsufficientEvidence", NO_SOURCE, limitations + ["Hạn mức không đủ để xử lý."], None)
@@ -90,7 +108,9 @@ def ground(
     if req.accounting:
         from app.answering.metered import generate
 
-        raw, llm, chunks = generate(req, deps.provider, deps.settings, system, schema, chunks, payload_for)
+        raw, llm, chunks = generate(
+            req, deps.provider, deps.settings, system, schema, chunks, payload_for, deps.before_dispatch,
+        )
         if deps.on_usage is not None:
             deps.on_usage(llm)
         return Grounded(raw, llm, chunks, limitations, prepared.pins)
@@ -136,7 +156,10 @@ def parse_grounded(req: AdapterRequest, g: Grounded, required: tuple[str, ...] =
     all_limits = (g.limitations + model_limits)[:20]
     citations = build_citations(raw["citations"], {sc.chunk.chunk_id: sc for sc in g.chunks}, g.pins)
     if raw["status"] == "insufficient" or not citations:
-        return _terminal(req, "InsufficientEvidence", NO_SOURCE, all_limits, g.llm, assumptions)
+        message = NO_SOURCE
+        if _needs_detail(req):
+            message += " Bạn gửi tên tài liệu hoặc nội dung cần giải thích giúp mình nhé."
+        return _terminal(req, "InsufficientEvidence", message, all_limits, g.llm, assumptions)
     return Parsed(raw, g.llm, assumptions, all_limits, citations)
 
 

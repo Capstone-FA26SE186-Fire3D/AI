@@ -15,6 +15,7 @@ from app.answering.prompts import (
     DOOR_STATES, DRAFT_SCHEMA, SITUATION_AUDIENCES, SITUATION_EQUIPMENT, WORKING_HOURS, bim_summary,
     usable_capabilities,
 )
+from app.answering.safety import normalize
 from app.answering.usage import to_usage
 from app.answering.validate import clean_list, to_plain_text
 from app.sources.resolver import PreparedSources
@@ -107,7 +108,7 @@ def _object_invalid(obj: dict) -> bool:
     return any(True for _ in _VALIDATOR.iter_errors({"schemaVersion": "fet3d.editor/1", "objects": [obj]}))
 
 
-def build_state(model_state: dict, bim: BimPin) -> tuple[dict, list[str]]:
+def build_state(model_state: dict, bim: BimPin, *, selected: dict | None = None) -> tuple[dict, list[str]]:
     limitations: list[str] = []
     ms = model_state if isinstance(model_state, dict) else {}
     state: dict = {
@@ -137,7 +138,7 @@ def build_state(model_state: dict, bim: BimPin) -> tuple[dict, list[str]]:
             state["modePolicy"] = {"allowedModes": modes}
 
     if bim.infrastructure is not None:
-        limitations.extend(_situation_fields(ms, state))
+        limitations.extend(_situation_fields(ms, state, selected or {}))
 
     caps = usable_capabilities(bim.runtime)
     objects: list[dict] = []
@@ -175,7 +176,7 @@ _ASSUMPTION_LIMITS = {"time": 100, "location": 500, "cause": 500}
 _SITUATION_FIELD_NAMES = {"audience": "đối tượng luyện tập", "workingHours": "trong giờ hay ngoài giờ", "assumption": "giả định tình huống"}
 
 
-def _situation_fields(ms: dict, state: dict) -> list[str]:
+def _situation_fields(ms: dict, state: dict, selected: dict) -> list[str]:
     """Copies the PC06 fields the model filled correctly into state; one limitation per field the user still has to fill."""
     missing: list[str] = []
     if ms.get("audience") in SITUATION_AUDIENCES:
@@ -189,7 +190,8 @@ def _situation_fields(ms: dict, state: dict) -> list[str]:
     raw = ms.get("assumption") if isinstance(ms.get("assumption"), dict) else {}
     assumption: dict = {}
     for key, limit in _ASSUMPTION_LIMITS.items():
-        text = to_plain_text(raw.get(key), limit)
+        # Validated editor values are plain text. The Markdown cleaner is for model output only.
+        text = selected.get(f"assumption.{key}") or to_plain_text(raw.get(key), limit)
         if text:
             assumption[key] = text
     people = raw.get("peoplePresent")
@@ -247,6 +249,100 @@ def rule_results_from_flags(bim: BimPin) -> list[RuleResult]:
     return results
 
 
+_SELECTED_FIELDS = {
+    "audience": "đối tượng luyện tập", "workingHours": "khung giờ",
+    "assumption.time": "thời gian", "assumption.location": "vị trí",
+    "assumption.cause": "nguyên nhân", "assumption.peoplePresent": "số người",
+}
+
+
+def apply_selected(raw: dict, selected: dict) -> tuple[dict, list[str]]:
+    """Only typed PC06 fields may override a draft. Never mutate the model response."""
+    out = dict(raw) if isinstance(raw, dict) else {}
+    assumption = out.get("assumption")
+    if any(key.startswith("assumption.") for key in selected):
+        out["assumption"] = dict(assumption) if isinstance(assumption, dict) else {}
+    changed = []
+    for key in _SELECTED_FIELDS:
+        if key not in selected:
+            continue
+        value = selected[key]
+        parent, dot, child = key.partition(".")
+        target, field = (out["assumption"], child) if dot else (out, parent)
+        if type(target.get(field)) is not type(value) or target[field] != value:
+            changed.append(key)
+        target[field] = value
+    return out, changed
+
+
+_PEOPLE = re.compile(
+    r"\b(?:(?:so nguoi|people present)\s*(?:la|is|:|=)?\s*(\d{1,6})|"
+    r"(\d{1,6})\s*(?:nguoi|hoc vien|hoc sinh|sinh vien|cu dan|nhan vien|people|persons|occupants))\b"
+)
+_GROUP_BEFORE = re.compile(r"\b(?:nhom|to|doi|group|team)(?: (?:co|gom|la|of))?\s*[:=]?\s*$")
+_GROUP_AFTER = re.compile(r"\s*(?:/|moi |mot |per )\s*(?:nhom|to|doi|group|team)\b")
+
+
+def _wrong_headcount(text: str, total: int) -> bool:
+    for match in _PEOPLE.finditer(text):
+        count = int(match[1] or match[2])
+        if count == total:
+            continue
+        # A group may be smaller than the total. It cannot exceed it, even for a zero-person draft.
+        if count < total and (
+            _GROUP_BEFORE.search(text, 0, match.start()) or _GROUP_AFTER.match(text, match.end())
+        ):
+            continue
+        return True
+    return False
+
+
+def _remove_stale_prose(state: dict, selected: dict, plan: dict, model: dict, narrative: list[str]) -> list[str]:
+    """Drop conflicting titles and labels. Report fields that require the caller to replace the narrative."""
+    previous = model.get("assumption") if isinstance(model, dict) else None
+    patterns: list[tuple[str, re.Pattern]] = []
+    for field in _ASSUMPTION_LIMITS:
+        key = f"assumption.{field}"
+        if key not in selected:
+            continue
+        # Either the saved plan or the model may still be cited after a structured override.
+        old_values = [plan.get(key), previous.get(field) if isinstance(previous, dict) else None]
+        for value in old_values:
+            if not isinstance(value, str) or not value.strip():
+                continue
+            pattern = re.compile(r"(?<!\w)" + re.escape(normalize(value)) + r"(?!\w)")
+            if not pattern.search(normalize(selected[key])):
+                patterns.append((key, pattern))
+
+    stale = set()
+
+    def conflict(text: str) -> bool:
+        text = normalize(text)
+        hits = {key for key, pattern in patterns if pattern.search(text)}
+        people = "assumption.peoplePresent"
+        if people in selected and _wrong_headcount(text, selected[people]):
+            hits.add(people)
+        stale.update(hits)
+        return bool(hits)
+
+    for text in narrative:
+        conflict(text)
+    if conflict(state.get("name", "")):
+        del state["name"]
+    for obj in state.get("objects", []):
+        if conflict(obj.get("label", "")):
+            del obj["label"]
+    return [key for key in _SELECTED_FIELDS if key in stale]
+
+
+def _selection_note(changes: list[str], selected: dict) -> str:
+    names = [
+        f"số người là {selected[key]}" if key == "assumption.peoplePresent" else _SELECTED_FIELDS[key]
+        for key in changes
+    ]
+    return "Đã giữ " + ", ".join(names) + " theo lựa chọn của bạn. Hãy kiểm tra lại bố trí trước khi lưu."
+
+
 def run_scenario_draft(
     req: AdapterRequest, prepared: PreparedSources, deps: PipelineDeps, budget: int | None
 ) -> AdapterResponse:
@@ -278,7 +374,42 @@ def run_scenario_draft(
             p.limitations + ["Bản nháp không dựa trên anchor nào của BIM đã ghim."], g.llm, p.assumptions,
         ))
 
-    state, state_limits = build_state(p.raw["state"], bim)
+    facts = req.supplement.context if req.supplement else None
+    selected = (facts.selected_changes.model_dump(by_alias=True, exclude_none=True)
+                if facts and facts.selected_changes else {})
+    raw = p.raw["state"]
+    changes = []
+    if selected and bim.infrastructure is not None:
+        raw, changes = apply_selected(raw, selected)
+    state, state_limits = build_state(raw, bim, selected=selected)
+    if selected and bim.infrastructure is not None:
+        # build_state may discard an entire incomplete assumption or strip invalid text.
+        _, lost = apply_selected(state, selected)
+        if lost:
+            assumption = raw.get("assumption")
+            missing = [
+                label for key, label in _SELECTED_FIELDS.items()
+                if key.startswith("assumption.") and isinstance(assumption, dict)
+                and not str(assumption.get(key.split(".")[1], "")).strip()
+            ]
+            reason = "Bản nháp chưa giữ được " + ", ".join(_SELECTED_FIELDS[k] for k in lost) + "."
+            if missing:
+                reason += " Hãy bổ sung " + ", ".join(missing) + "."
+            return done(_terminal(req, "InsufficientEvidence", reason, [reason], g.llm))
+        prose = [notes, *p.assumptions, *p.limitations, state.get("learnerInstructions", ""),
+                 *state.get("learningObjectives", [])]
+        plan = facts.plan.model_dump(by_alias=True, exclude_none=True)
+        stale = _remove_stale_prose(state, selected, plan, p.raw["state"], prose)
+        changes.extend(key for key in stale if key not in changes)
+    if changes or (selected and bim.infrastructure is None):
+        # Do not return prose written for conflicting values, even in the learner instructions.
+        notes = (_selection_note(changes, selected) if changes else
+                 "Chưa áp dụng lựa chọn vì bản nháp chưa gắn với hạ tầng PCCC đã khóa.")
+        state_limits.insert(0, notes)
+        p.assumptions = []
+        p.limitations = []
+        state.pop("learnerInstructions", None)
+        state.pop("learningObjectives", None)
     return done(AdapterResponse(
         request_id=req.request_id, response_type=req.response_type, status="NeedsUserEdit",
         recommendation=notes, scenario_draft=ScenarioDraftOut(state=state, notes=notes), bim_anchors=anchors,

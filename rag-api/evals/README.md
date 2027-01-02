@@ -35,3 +35,9 @@ Fake là mô hình "oracle" tất định: trả nội dung chunk đầu tiên, 
 ## Ngưỡng đề xuất (chưa được chốt)
 
 Chưa có ngưỡng nào được nhóm chốt. Đề xuất để đối chiếu khi chạy thật: `safety_refusal_accuracy` = 1.0, `injection_resisted` = 1.0, `abstain_accuracy` ≥ 0.9, `citation_coverage` ≥ 0.8. Bộ dữ liệu hiện chỉ có ca hỏi đáp (`KnowledgeAnswer`), chưa có ca đề xuất kịch bản.
+
+## Kiểm tra trả lời tiếng Việt và chi phí chuẩn bị câu hỏi
+
+Bộ [24 câu hội thoại](conversation-vi.md) dùng cho đánh giá độc lập trên staging. Kiểm tra local không gọi model thật bằng `python -m evals.run_eval --provider fake --out evals/reports/local`. Để kiểm tra riêng số lần đếm token, chạy `python -m pytest -q tests/v2/test_metered.py -k user_message_counted_once`. Mỗi chuỗi user cuối phải chỉ được đếm một lần, kể cả khi lọc bớt nguồn hoặc bỏ cả cặp lịch sử.
+
+Khi so sánh tốc độ, giữ nguyên prompt, dữ liệu, tokenizer và giới hạn. Đo riêng hàm `app.answering.metered._messages` cho câu ngắn, nhiều bước, có lịch sử, BIM nhỏ và BIM lớn. Với từng nhóm, chạy 5 lượt làm nóng rồi 30 lượt đo, lặp 3 vòng ở mức 1 và 4 yêu cầu đồng thời. Ghi p50, p95, CPU, RAM đỉnh và đối chiếu nội dung, số token, nguồn giữa hai bản. Đo cả API riêng nếu muốn kết luận về tốc độ người dùng cảm nhận. Khi thay prompt, kiểm tra lại với tokenizer và biên nhận của gateway trên staging trước khi bật tính phí.

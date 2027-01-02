@@ -326,3 +326,27 @@ def test_without_infrastructure_the_draft_is_unchanged():
     assert not {"audience", "workingHours", "assumption"} & set(state), "PC06 fields only for a situation on an infrastructure"
     payload = provider.calls[0]  # the fake provider records the payload it was sent
     assert "infrastructure" not in payload["bim"]
+
+
+@pytest.mark.parametrize("key,value", [
+    ("audience", "EvacuationGuide"), ("workingHours", "InHours"),
+    ("assumption.time", "10:00"), ("assumption.location", "Tầng 2"),
+    ("assumption.cause", "Mất điện"), ("assumption.peoplePresent", 0),
+])
+def test_selected_field_wins_without_changing_model_or_bim(key, value):
+    from app.answering.scenario import apply_selected
+    raw = {"audience": "Evacuee", "workingHours": "OffHours", "assumption": dict(ASSUMPTION)}
+    old = copy.deepcopy(raw)
+    merged, changed = apply_selected(raw, {key: value})
+    assert changed == [key] and raw == old
+    state, _ = build_state(merged, _pin(infrastructure=INFRA))
+    assert apply_selected(state, {key: value})[1] == []
+    assert state["geometry"]["artifactId"] == BIM["geometry"]["artifactId"]
+
+
+def test_selected_zero_is_not_false_and_does_not_require_old_value():
+    from app.answering.scenario import apply_selected
+    for raw in ({}, {"assumption": {"peoplePresent": False}}):
+        merged, changed = apply_selected(raw, {"assumption.peoplePresent": 0})
+        assert changed == ["assumption.peoplePresent"]
+        assert type(merged["assumption"]["peoplePresent"]) is int
